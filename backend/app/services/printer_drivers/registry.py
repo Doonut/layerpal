@@ -36,6 +36,9 @@ class DriverSpec:
     probe: Callable[[ConnectionSettings], Awaitable[dict[str, Any]]]
     # What a printer of this brand can do, given its model when known.
     capabilities: Callable[[str | None], PrinterCapabilities]
+    # The models the add-printer form offers for this brand, as stored in
+    # ``printers.model``. Empty lets people type the model instead.
+    models: tuple[str, ...] = ()
 
 
 _drivers: dict[str, DriverSpec] = {}

@@ -28,7 +28,25 @@ async def test_list_vendors(async_client: AsyncClient):
     response = await async_client.get("/api/v1/printers/vendors")
     assert response.status_code == 200
     vendors = response.json()
-    assert vendors[0] == {"vendor": "bambu", "display_name": "Bambu Lab"}
+    assert vendors[0] == {"vendor": "bambu", "display_name": "Bambu Lab", "models": []}
+    flashforge = next(v for v in vendors if v["vendor"] == "flashforge")
+    assert flashforge["models"] == ["Creator 5 Pro"]
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+async def test_add_printer_diagnostic_takes_the_brand(async_client: AsyncClient):
+    from backend.app.schemas.printer import PrinterDiagnosticResult
+
+    result = PrinterDiagnosticResult(ip_address="192.168.1.101", overall="ok", checks=[])
+    with patch(
+        "backend.app.api.routes.printers.run_connection_diagnostic", new=AsyncMock(return_value=result)
+    ) as diagnose:
+        response = await async_client.post(
+            "/api/v1/printers/diagnostic", json={"ip_address": "192.168.1.101", "vendor": "flashforge"}
+        )
+    assert response.status_code == 200
+    assert diagnose.await_args.kwargs["vendor"] == "flashforge"
 
 
 @pytest.mark.asyncio

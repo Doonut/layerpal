@@ -34,6 +34,11 @@ const CHECK_FALLBACKS: Partial<Record<DiagnosticCheck['id'], { title: string } &
     fail: 'The printer is reachable but rejected the saved credentials. Re-copy the device key from the printer LAN page and update this printer in LayerPal.',
     skip: 'Not checked — the FlashForge local API could not be reached.',
   },
+  driver_connection: {
+    title: 'Printer connection',
+    pass: 'The printer answered through its driver.',
+    fail: 'LayerPal could not connect to the printer ({{reason}}). Check the IP address, serial number and access code, and that the printer is switched on.',
+  },
   flashforge_polling: {
     title: 'LayerPal polling connection',
     pass: 'LayerPal is receiving printer status from the FlashForge local API.',
@@ -125,6 +130,7 @@ type Connection = {
   ip_address: string;
   serial_number?: string;
   access_code?: string;
+  vendor?: string;
 };
 
 // Keep in sync with backend `PUBLISH_WAIT_DEFAULT` in

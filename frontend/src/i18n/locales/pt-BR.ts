@@ -756,6 +756,8 @@ export default {
       plateChangerShowCountHelp: 'Quando o trocador de placas está vazio, o cartão mostra isso mesmo assim.',
       fromPrinterSettings: 'A partir das configurações da impressora',
       modelOptional: 'Modelo (opcional)',
+      brand: 'Marca',
+      modelNamePlaceholder: 'Nome do modelo',
       saveChanges: 'Salvar alterações',
       hostPlaceholder: '192.168.1.100 ou impressora.local',
       seriesGroup: 'Série {{series}}',
@@ -9237,6 +9239,11 @@ export default {
         pass: "O LayerPal está recebendo o status da impressora pela API local da FlashForge.",
         fail: "O LayerPal não está recebendo o status da impressora agora. Verifique o IP salvo, o número de série e a chave do dispositivo, depois reinicie o monitor da impressora se necessário.",
         skip: "Não verificado — este monitor de impressora ainda não está em execução.",
+      },
+      driver_connection: {
+        title: 'Conexão com a impressora',
+        pass: 'A impressora respondeu pelo seu driver.',
+        fail: 'O LayerPal não conseguiu se conectar à impressora ({{reason}}). Verifique o endereço IP, o número de série e o código de acesso, e se a impressora está ligada.',
       },
       printer_publishing: {
         title: 'Impressora publicando status',

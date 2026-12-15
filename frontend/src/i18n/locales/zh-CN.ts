@@ -756,6 +756,8 @@ export default {
       plateChangerShowCountHelp: '换板器为空时，卡片仍会显示。',
       fromPrinterSettings: '来自打印机设置',
       modelOptional: '型号（可选）',
+      brand: '品牌',
+      modelNamePlaceholder: '型号名称',
       saveChanges: '保存更改',
       hostPlaceholder: '192.168.1.100 或 printer.local',
       seriesGroup: '{{series}} 系列',
@@ -9235,6 +9237,11 @@ export default {
         pass: "LayerPal 正在从 FlashForge 本地 API 接收打印机状态。",
         fail: "LayerPal 当前未接收打印机状态。请检查保存的 IP 地址、序列号和设备密钥，必要时重启打印机监视器。",
         skip: "未检查 — 此打印机监视器尚未运行。",
+      },
+      driver_connection: {
+        title: '打印机连接',
+        pass: '打印机已通过其驱动程序响应。',
+        fail: 'LayerPal 无法连接到打印机（{{reason}}）。请检查 IP 地址、序列号和访问码，并确认打印机已开机。',
       },
       printer_publishing: {
         title: '打印机正在发布状态',

@@ -761,6 +761,8 @@ export default {
       plateChangerShowCountHelp: 'When the plate changer is empty, the card shows it anyway.',
       fromPrinterSettings: 'From printer settings',
       modelOptional: 'Model (optional)',
+      brand: 'Brand',
+      modelNamePlaceholder: 'Model name',
       saveChanges: 'Save Changes',
       hostPlaceholder: '192.168.1.100 or printer.local',
       seriesGroup: '{{series}} Series',
@@ -9304,6 +9306,11 @@ export default {
         pass: 'LayerPal is receiving printer status from the FlashForge local API.',
         fail: 'LayerPal is not receiving printer status right now. Check the saved IP address, serial number, and device key, then restart the printer monitor if needed.',
         skip: 'Not checked — this printer monitor is not running yet.',
+      },
+      driver_connection: {
+        title: 'Printer connection',
+        pass: 'The printer answered through its driver.',
+        fail: 'LayerPal could not connect to the printer ({{reason}}). Check the IP address, serial number and access code, and that the printer is switched on.',
       },
       printer_publishing: {
         title: 'Printer is publishing status',

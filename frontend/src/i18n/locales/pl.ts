@@ -761,6 +761,8 @@ export default {
       plateChangerShowCountHelp: 'Gdy zmieniarka płyt jest pusta, karta i tak to pokazuje.',
       fromPrinterSettings: 'Z ustawień drukarki',
       modelOptional: 'Model (opcjonalnie)',
+      brand: 'Marka',
+      modelNamePlaceholder: 'Nazwa modelu',
       saveChanges: 'Zapisz zmiany',
       hostPlaceholder: '192.168.1.100 lub drukarka.local',
       seriesGroup: 'Seria {{series}}',
@@ -9303,6 +9305,11 @@ export default {
         pass: 'LayerPal otrzymuje stan drukarki z lokalnego API FlashForge.',
         fail: 'LayerPal nie otrzymuje teraz stanu drukarki. Sprawdź zapisany adres IP, numer seryjny i klucz urządzenia, a w razie potrzeby uruchom ponownie monitor drukarki.',
         skip: 'Nie sprawdzono — monitor tej drukarki jeszcze nie działa.',
+      },
+      driver_connection: {
+        title: 'Połączenie z drukarką',
+        pass: 'Drukarka odpowiedziała przez swój sterownik.',
+        fail: 'LayerPal nie może połączyć się z drukarką ({{reason}}). Sprawdź adres IP, numer seryjny i kod dostępu oraz czy drukarka jest włączona.',
       },
       printer_publishing: {
         title: 'Drukarka publikuje stan',

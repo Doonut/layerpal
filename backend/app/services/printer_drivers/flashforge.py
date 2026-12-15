@@ -60,6 +60,7 @@ SPEC = DriverSpec(
     create=create,
     probe=probe,
     capabilities=capabilities,
+    models=("Creator 5 Pro",),
 )
 
 

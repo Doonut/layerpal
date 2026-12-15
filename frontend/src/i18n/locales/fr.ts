@@ -756,6 +756,8 @@ export default {
       plateChangerShowCountHelp: 'Lorsque le changeur de plateaux est vide, la carte l\'affiche quand même.',
       fromPrinterSettings: 'Depuis les paramètres imprimante',
       modelOptional: 'Modèle (optionnel)',
+      brand: 'Marque',
+      modelNamePlaceholder: 'Nom du modèle',
       saveChanges: 'Enregistrer les modifications',
       hostPlaceholder: '192.168.1.100 ou imprimante.local',
       seriesGroup: 'Série {{series}}',
@@ -9238,6 +9240,11 @@ export default {
         pass: "LayerPal reçoit l’état de l’imprimante depuis l’API locale FlashForge.",
         fail: "LayerPal ne reçoit pas l’état de l’imprimante pour le moment. Vérifiez l’adresse IP, le numéro de série et la clé d’appareil enregistrés, puis redémarrez le moniteur de l’imprimante si nécessaire.",
         skip: "Non vérifié — ce moniteur d’imprimante n’est pas encore en cours d’exécution.",
+      },
+      driver_connection: {
+        title: 'Connexion à l’imprimante',
+        pass: 'L’imprimante a répondu via son pilote.',
+        fail: 'LayerPal n’a pas pu se connecter à l’imprimante ({{reason}}). Vérifiez l’adresse IP, le numéro de série et le code d’accès, et que l’imprimante est allumée.',
       },
       printer_publishing: {
         title: 'L\'imprimante publie son état',

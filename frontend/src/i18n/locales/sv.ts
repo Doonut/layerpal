@@ -759,6 +759,8 @@ export default {
       plateChangerShowCountHelp: 'När plattbytaren är tom visar kortet det ändå.',
       fromPrinterSettings: 'Från skrivarens inställningar',
       modelOptional: 'Modell (valfritt)',
+      brand: 'Märke',
+      modelNamePlaceholder: 'Modellnamn',
       saveChanges: 'Spara ändringar',
       hostPlaceholder: '192.168.1.100 eller skrivare.local',
       seriesGroup: '{{series}}-serien',
@@ -9332,6 +9334,11 @@ errors: {
         pass: 'LayerPal tar emot skrivarstatus från FlashForges lokala API.',
         fail: 'LayerPal tar inte emot någon skrivarstatus just nu. Kontrollera sparad IP-adress, serienummer och enhetsnyckel och starta vid behov om skrivarövervakningen.',
         skip: 'Inte kontrollerat — skrivarövervakningen körs inte än.',
+      },
+      driver_connection: {
+        title: 'Skrivaranslutning',
+        pass: 'Skrivaren svarade via sin drivrutin.',
+        fail: 'LayerPal kunde inte ansluta till skrivaren ({{reason}}). Kontrollera IP-adress, serienummer och åtkomstkod, och att skrivaren är påslagen.',
       },
       printer_publishing: {
         title: 'Skrivaren publicerar status',

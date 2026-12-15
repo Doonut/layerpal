@@ -19,6 +19,7 @@ import ssl
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from backend.app.models.printer import Printer
 from backend.app.schemas.printer import DiagnosticCheck, PrinterDiagnosticResult
@@ -538,8 +539,60 @@ async def _append_environment_checks(
     return network_mode
 
 
+def _overall(checks: list[DiagnosticCheck]) -> str:
+    statuses = {c.status for c in checks}
+    if "fail" in statuses:
+        return "problems"
+    if "warn" in statuses:
+        return "warnings"
+    return "ok"
+
+
+async def _run_driver_diagnostic(
+    ip_address: str,
+    vendor: str,
+    *,
+    printer: Printer | None,
+    serial_number: str | None,
+    access_code: str | None,
+) -> PrinterDiagnosticResult:
+    """Checks for a brand with no diagnostic of its own: ask its driver to connect.
+
+    Every driver has a ``probe``, so a newly contributed brand gets a working
+    check in the add-printer form without writing diagnostic code.
+    """
+    from backend.app.services.printer_drivers import ConnectionSettings, get_driver_spec
+
+    checks: list[DiagnosticCheck] = []
+    serial_number = serial_number or getattr(printer, "serial_number", None) or ""
+    access_code = access_code or getattr(printer, "access_code", None) or ""
+    try:
+        spec = get_driver_spec(vendor)
+        result = await spec.probe(
+            ConnectionSettings(
+                ip_address=ip_address,
+                serial_number=serial_number,
+                access_code=access_code,
+                model=getattr(printer, "model", None),
+            )
+        )
+        ok = bool(result.get("success"))
+        params = {} if ok else {"reason": str(result.get("reason") or "unknown")}
+    except Exception:
+        logger.debug("Driver probe failed during diagnostic (vendor %s)", vendor, exc_info=True)
+        ok, params = False, {"reason": "error"}
+    checks.append(DiagnosticCheck(id="driver_connection", status="pass" if ok else "fail", params=params))
+    await _append_environment_checks(checks, ip_address)
+    return PrinterDiagnosticResult(
+        printer_id=getattr(printer, "id", None),
+        ip_address=ip_address,
+        overall=_overall(checks),
+        checks=checks,
+    )
+
+
 async def _run_flashforge_diagnostic(ip_address: str, printer: Printer) -> PrinterDiagnosticResult:
-    """Run FlashForge-specific connection checks for a saved printer."""
+    """Run FlashForge-specific connection checks, for a saved printer or one being added."""
     checks: list[DiagnosticCheck] = []
 
     api_ok, camera_ok = await asyncio.gather(
@@ -569,7 +622,8 @@ async def _run_flashforge_diagnostic(ip_address: str, printer: Printer) -> Print
     else:
         checks.append(DiagnosticCheck(id="flashforge_auth", status="fail"))
 
-    state = printer_manager.get_status(printer.id)
+    printer_id = getattr(printer, "id", None)
+    state = printer_manager.get_status(printer_id) if printer_id is not None else None
     if state is None:
         checks.append(DiagnosticCheck(id="flashforge_polling", status="skip"))
     elif getattr(state, "connected", False):
@@ -577,18 +631,10 @@ async def _run_flashforge_diagnostic(ip_address: str, printer: Printer) -> Print
     else:
         checks.append(DiagnosticCheck(id="flashforge_polling", status="fail"))
 
-    statuses = {c.status for c in checks}
-    if "fail" in statuses:
-        overall = "problems"
-    elif "warn" in statuses:
-        overall = "warnings"
-    else:
-        overall = "ok"
-
     return PrinterDiagnosticResult(
-        printer_id=printer.id,
+        printer_id=printer_id,
         ip_address=ip_address,
-        overall=overall,
+        overall=_overall(checks),
         checks=checks,
     )
 
@@ -601,6 +647,7 @@ async def run_connection_diagnostic(
     access_code: str | None = None,
     wait_for_publish_seconds: float = 0.0,
     progress: dict | None = None,
+    vendor: str | None = None,
 ) -> PrinterDiagnosticResult:
     """Run connection checks for a printer.
 
@@ -617,8 +664,22 @@ async def run_connection_diagnostic(
     this is how it can still say which step hung and keep what finished --
     a bare "timed out" for every printer is all #3164's bundle could show.
     """
-    if printer is not None and is_flashforge_model(getattr(printer, "model", None)):
-        return await _run_flashforge_diagnostic(ip_address, printer)
+    from backend.app.services.printer_drivers import DEFAULT_VENDOR, vendor_of
+
+    # The brand decides which checks run: the saved printer's, or the one
+    # being added. Older FlashForge rows may predate the vendor column.
+    if printer is not None:
+        vendor = vendor_of(printer)
+        if vendor == DEFAULT_VENDOR and is_flashforge_model(getattr(printer, "model", None)):
+            vendor = "flashforge"
+    vendor = (vendor or DEFAULT_VENDOR).strip().lower()
+    if vendor == "flashforge":
+        target = printer or SimpleNamespace(id=None, serial_number=serial_number, access_code=access_code)
+        return await _run_flashforge_diagnostic(ip_address, target)
+    if vendor != DEFAULT_VENDOR:
+        return await _run_driver_diagnostic(
+            ip_address, vendor, printer=printer, serial_number=serial_number, access_code=access_code
+        )
 
     checks: list[DiagnosticCheck] = []
     if progress is None:

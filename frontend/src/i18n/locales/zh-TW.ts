@@ -756,6 +756,8 @@ export default {
       plateChangerShowCountHelp: '換板器為空時，卡片仍會顯示。',
       fromPrinterSettings: '來自印表機設定',
       modelOptional: '型號（可選）',
+      brand: '品牌',
+      modelNamePlaceholder: '型號名稱',
       saveChanges: '儲存更改',
       hostPlaceholder: '192.168.1.100 或 printer.local',
       seriesGroup: '{{series}} 系列',
@@ -9235,6 +9237,11 @@ export default {
         pass: "LayerPal 正在從 FlashForge 本機 API 接收印表機狀態。",
         fail: "LayerPal 目前未接收印表機狀態。請檢查儲存的 IP 位址、序號和裝置金鑰，必要時重新啟動印表機監視器。",
         skip: "未檢查 — 此印表機監視器尚未執行。",
+      },
+      driver_connection: {
+        title: '印表機連線',
+        pass: '印表機已透過其驅動程式回應。',
+        fail: 'LayerPal 無法連線到印表機（{{reason}}）。請檢查 IP 位址、序號和存取碼，並確認印表機已開機。',
       },
       printer_publishing: {
         title: '印表機正在發佈狀態',

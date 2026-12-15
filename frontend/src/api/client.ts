@@ -312,9 +312,18 @@ export interface DiagnosticCheck {
     | 'developer_mode'
     | 'printer_publishing'
     | 'flashforge_auth'
-    | 'flashforge_polling';
+    | 'flashforge_polling'
+    | 'driver_connection';
   status: DiagnosticStatus;
   params: Record<string, string | number>;
+}
+
+/** A printer brand the server has a driver for. */
+export interface PrinterVendor {
+  vendor: string;
+  display_name: string;
+  // Models the add-printer form offers; empty means the model is typed in.
+  models: string[];
 }
 
 export interface PrinterDiagnosticResult {
@@ -513,6 +522,8 @@ export interface Printer {
   name: string;
   serial_number: string;
   ip_address: string;
+  // Printer driver key, e.g. 'bambu' or 'flashforge' (GET /printers/vendors).
+  vendor?: string;
   // Optional because the backend only returns access_code when the caller has
   // PRINTERS_UPDATE — Admin / Operator JWTs or auth-disabled mode. Viewers and
   // API keys receive a Printer without this field.
@@ -990,6 +1001,8 @@ export interface PrinterCreate {
   ip_address: string;
   access_code: string;
   model?: string;
+  // Printer driver key; the server defaults to 'bambu'.
+  vendor?: string;
   location?: string | null;
   auto_archive?: boolean;
   // Maintenance Mode flag (#1476). Backend already gates MQTT, queue dispatch,
@@ -6089,6 +6102,7 @@ export const api = {
 
   // Printers
   getPrinters: () => request<Printer[]>('/printers/'),
+  getPrinterVendors: () => request<PrinterVendor[]>('/printers/vendors'),
   getPrinter: (id: number) => request<Printer>(`/printers/${id}`),
   createPrinter: (data: PrinterCreate) =>
     request<Printer>('/printers/', {
@@ -8685,6 +8699,7 @@ export const api = {
     ip_address: string;
     serial_number?: string;
     access_code?: string;
+    vendor?: string;
   }) =>
     request<PrinterDiagnosticResult>('/printers/diagnostic', {
       method: 'POST',

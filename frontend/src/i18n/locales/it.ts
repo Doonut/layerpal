@@ -756,6 +756,8 @@ export default {
       plateChangerShowCountHelp: 'Quando il cambio piatto è vuoto, la scheda lo mostra comunque.',
       fromPrinterSettings: 'Dalle impostazioni della stampante',
       modelOptional: 'Modello (opzionale)',
+      brand: 'Marca',
+      modelNamePlaceholder: 'Nome del modello',
       saveChanges: 'Salva modifiche',
       hostPlaceholder: '192.168.1.100 o stampante.local',
       seriesGroup: 'Serie {{series}}',
@@ -9237,6 +9239,11 @@ export default {
         pass: "LayerPal sta ricevendo lo stato della stampante dall’API locale FlashForge.",
         fail: "LayerPal non sta ricevendo lo stato della stampante in questo momento. Controlla indirizzo IP salvato, numero di serie e chiave dispositivo, quindi riavvia il monitor della stampante se necessario.",
         skip: "Non verificato — questo monitor della stampante non è ancora in esecuzione.",
+      },
+      driver_connection: {
+        title: 'Connessione alla stampante',
+        pass: 'La stampante ha risposto tramite il suo driver.',
+        fail: 'LayerPal non è riuscito a connettersi alla stampante ({{reason}}). Controlla indirizzo IP, numero di serie e codice di accesso, e che la stampante sia accesa.',
       },
       printer_publishing: {
         title: 'La stampante pubblica lo stato',

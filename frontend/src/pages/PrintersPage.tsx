@@ -9130,9 +9130,21 @@ export function AddPrinterModal({
     ip_address: '',
     access_code: '',
     model: '',
+    vendor: 'bambu',
     location: '',
     auto_archive: true,
   });
+
+  // Printer brands this server has drivers for. Until the list loads, or if
+  // it fails, the form is the Bambu Lab form it has always been.
+  const { data: vendors } = useQuery({
+    queryKey: ['printerVendors'],
+    queryFn: api.getPrinterVendors,
+    staleTime: Infinity,
+  });
+  const vendor = form.vendor || 'bambu';
+  const isBambu = vendor === 'bambu';
+  const vendorSpec = vendors?.find((v) => v.vendor === vendor);
 
   // Discovery state
   const [discovering, setDiscovering] = useState(false);
@@ -9198,6 +9210,7 @@ export function AddPrinterModal({
         ip_address: form.ip_address.trim(),
         serial_number: form.serial_number.trim() || undefined,
         access_code: form.access_code || undefined,
+        vendor,
       });
       if (result.checks.some((c) => c.status === 'fail')) {
         setSaveWarning(result);
@@ -9337,7 +9350,34 @@ export function AddPrinterModal({
         <CardContent>
           <h2 className="text-xl font-semibold mb-4">{t('printers.addPrinter')}</h2>
 
-          {/* Discovery Section */}
+          {/* Brand picker: one entry per registered driver, so a newly
+              contributed driver shows up here without frontend changes. Only
+              shown once there is more than one brand to choose from. */}
+          {vendors && vendors.length > 1 && (
+            <div className="mb-4">
+              <label htmlFor="add-printer-vendor" className="block text-sm text-bambu-gray mb-1">
+                {t('printers.modal.brand')}
+              </label>
+              <select
+                id="add-printer-vendor"
+                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                value={vendor}
+                onChange={(e) => {
+                  // A model from the previous brand means nothing to the next one.
+                  setCheckedFields({ vendor: e.target.value, model: '' });
+                  setDiscovered([]);
+                  setHasScanned(false);
+                }}
+              >
+                {vendors.map((v) => (
+                  <option key={v.vendor} value={v.vendor}>{v.display_name}</option>
+                ))}
+              </select>
+            </div>
+          )}
+
+          {/* Discovery Section: finds Bambu Lab printers only */}
+          {isBambu && (
           <div className="mb-4 pb-4 border-b border-bambu-dark-tertiary">
             {/* Subnet picker — always visible. The dropdown lists detected
                 interface subnets and a "Custom..." sentinel that reveals
@@ -9464,6 +9504,7 @@ export function AddPrinterModal({
               </p>
             )}
           </div>
+          )}
           <form onSubmit={handleAddSubmit} className="space-y-4">
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.name')}</label>
@@ -9496,7 +9537,7 @@ export function AddPrinterModal({
                 className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
                 value={form.serial_number}
                 onChange={(e) => setCheckedFields({ serial_number: e.target.value })}
-                placeholder="01P00A000000000"
+                placeholder={isBambu ? '01P00A000000000' : undefined}
               />
             </div>
             <div>
@@ -9510,43 +9551,65 @@ export function AddPrinterModal({
             </div>
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.modal.modelOptional')}</label>
+              {isBambu ? (
               <select
-                className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
-                value={form.model || ''}
-                onChange={(e) => setForm({ ...form, model: e.target.value })}
-              >
-                <option value="">{t('printers.modal.selectModel')}</option>
-                <optgroup label={t('printers.modal.seriesGroup', { series: 'A1' })}>
-                  <option value="A1">A1</option>
-                  <option value="A1 Mini">A1 Mini</option>
-                </optgroup>
-                <optgroup label={t('printers.modal.seriesGroup', { series: 'A2' })}>
-                  <option value="A2L">A2L</option>
-                </optgroup>
-                <optgroup label={t('printers.modal.seriesGroup', { series: 'H2' })}>
-                  <option value="H2C">H2C</option>
-                  <option value="H2D">H2D</option>
-                  <option value="H2D Pro">H2D Pro</option>
-                  <option value="H2S">H2S</option>
-                </optgroup>
-                <optgroup label={t('printers.modal.seriesGroup', { series: 'H3' })}>
-                  <option value="H3C">H3C</option>
-                </optgroup>
-                <optgroup label={t('printers.modal.seriesGroup', { series: 'P' })}>
-                  <option value="P1P">P1P</option>
-                  <option value="P1S">P1S</option>
-                  <option value="P2S">P2S</option>
-                  <option value="P3C">P3C</option>
-                </optgroup>
-                <optgroup label={t('printers.modal.seriesGroup', { series: 'X1' })}>
-                  <option value="X1">X1</option>
-                  <option value="X1C">X1 Carbon</option>
-                  <option value="X1E">X1E</option>
-                </optgroup>
-                <optgroup label={t('printers.modal.seriesGroup', { series: 'X2' })}>
-                  <option value="X2D">X2D</option>
-                </optgroup>
-              </select>
+                  className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                  value={form.model || ''}
+                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                >
+                  <option value="">{t('printers.modal.selectModel')}</option>
+                  <optgroup label={t('printers.modal.seriesGroup', { series: 'A1' })}>
+                    <option value="A1">A1</option>
+                    <option value="A1 Mini">A1 Mini</option>
+                  </optgroup>
+                  <optgroup label={t('printers.modal.seriesGroup', { series: 'A2' })}>
+                    <option value="A2L">A2L</option>
+                  </optgroup>
+                  <optgroup label={t('printers.modal.seriesGroup', { series: 'H2' })}>
+                    <option value="H2C">H2C</option>
+                    <option value="H2D">H2D</option>
+                    <option value="H2D Pro">H2D Pro</option>
+                    <option value="H2S">H2S</option>
+                  </optgroup>
+                  <optgroup label={t('printers.modal.seriesGroup', { series: 'H3' })}>
+                    <option value="H3C">H3C</option>
+                  </optgroup>
+                  <optgroup label={t('printers.modal.seriesGroup', { series: 'P' })}>
+                    <option value="P1P">P1P</option>
+                    <option value="P1S">P1S</option>
+                    <option value="P2S">P2S</option>
+                    <option value="P3C">P3C</option>
+                  </optgroup>
+                  <optgroup label={t('printers.modal.seriesGroup', { series: 'X1' })}>
+                    <option value="X1">X1</option>
+                    <option value="X1C">X1 Carbon</option>
+                    <option value="X1E">X1E</option>
+                  </optgroup>
+                  <optgroup label={t('printers.modal.seriesGroup', { series: 'X2' })}>
+                    <option value="X2D">X2D</option>
+                  </optgroup>
+                </select>
+              ) : vendorSpec && vendorSpec.models.length > 0 ? (
+                <select
+                  className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                  value={form.model || ''}
+                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                >
+                  <option value="">{t('printers.modal.selectModel')}</option>
+                  {vendorSpec.models.map((m) => (
+                    <option key={m} value={m}>{m}</option>
+                  ))}
+                </select>
+              ) : (
+                <input
+                  type="text"
+                  className="w-full px-3 py-2 bg-bambu-dark border border-bambu-dark-tertiary rounded-lg text-white focus:border-bambu-green focus:outline-none"
+                  value={form.model || ''}
+                  onChange={(e) => setForm({ ...form, model: e.target.value })}
+                  placeholder={t('printers.modal.modelNamePlaceholder')}
+                  maxLength={100}
+                />
+              )}
             </div>
             <div>
               <label className="block text-sm text-bambu-gray mb-1">{t('printers.modal.locationGroup')}</label>
@@ -9619,6 +9682,7 @@ export function AddPrinterModal({
           ip_address: form.ip_address.trim(),
           serial_number: form.serial_number.trim() || undefined,
           access_code: form.access_code || undefined,
+          vendor,
         }}
         printerName={form.name || null}
         onClose={() => setShowDiagnostic(false)}
@@ -10047,6 +10111,7 @@ function EditPrinterModal({
         ip_address: form.ip_address.trim(),
         serial_number: printer.serial_number,
         access_code: form.access_code || undefined,
+        vendor: printer.vendor,
       });
       if (result.checks.some((c) => c.status === 'fail')) {
         setSaveWarning(result);

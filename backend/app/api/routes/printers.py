@@ -254,7 +254,10 @@ async def list_printer_vendors(
     """The printer brands this server has drivers for, for the add-printer form."""
     from backend.app.services.printer_drivers import available_vendors
 
-    return [PrinterVendorResponse(vendor=s.vendor, display_name=s.display_name) for s in available_vendors()]
+    return [
+        PrinterVendorResponse(vendor=s.vendor, display_name=s.display_name, models=list(s.models))
+        for s in available_vendors()
+    ]
 
 
 @router.post("/", response_model=PrinterResponse)
@@ -1256,6 +1259,7 @@ async def diagnose_connection(
         req.ip_address,
         serial_number=req.serial_number or None,
         access_code=req.access_code or None,
+        vendor=req.vendor or None,
     )
 
 

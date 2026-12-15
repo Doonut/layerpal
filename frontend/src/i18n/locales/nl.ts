@@ -759,6 +759,8 @@ export default {
       plateChangerShowCountHelp: 'Als de plaatwisselaar leeg is, toont de kaart dat toch.',
       fromPrinterSettings: 'Uit printerinstellingen',
       modelOptional: 'Model (optioneel)',
+      brand: 'Merk',
+      modelNamePlaceholder: 'Modelnaam',
       saveChanges: 'Wijzigingen opslaan',
       hostPlaceholder: '192.168.1.100 of printer.local',
       seriesGroup: '{{series}}-serie',
@@ -9301,6 +9303,11 @@ export default {
         pass: 'LayerPal ontvangt printerstatus van de lokale FlashForge-API.',
         fail: 'LayerPal ontvangt op dit moment geen printerstatus. Controleer het opgeslagen IP-adres, serienummer en de apparaatsleutel en herstart zo nodig de printermonitor.',
         skip: 'Niet gecontroleerd — de printermonitor draait nog niet.',
+      },
+      driver_connection: {
+        title: 'Printerverbinding',
+        pass: 'De printer antwoordde via zijn driver.',
+        fail: 'LayerPal kon geen verbinding maken met de printer ({{reason}}). Controleer het IP-adres, serienummer en de toegangscode, en of de printer aan staat.',
       },
       printer_publishing: {
         title: 'Printer publiceert status',

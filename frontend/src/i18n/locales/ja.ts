@@ -755,6 +755,8 @@ export default {
       plateChangerShowCountHelp: 'プレートチェンジャーが空のときは、この設定に関係なくカードに表示されます。',
       fromPrinterSettings: 'プリンターの設定から取得',
       modelOptional: 'モデル（任意）',
+      brand: 'ブランド',
+      modelNamePlaceholder: 'モデル名',
       saveChanges: '変更を保存',
       hostPlaceholder: '192.168.1.100 または printer.local',
       seriesGroup: '{{series}}シリーズ',
@@ -9251,6 +9253,11 @@ export default {
         pass: "LayerPal は FlashForge ローカルAPIからプリンター状態を受信しています。",
         fail: "LayerPal は現在プリンター状態を受信していません。保存済みのIPアドレス、シリアル番号、デバイスキーを確認し、必要に応じてプリンターモニターを再起動してください。",
         skip: "未確認 — このプリンターモニターはまだ実行されていません。",
+      },
+      driver_connection: {
+        title: 'プリンター接続',
+        pass: 'プリンターがドライバー経由で応答しました。',
+        fail: 'LayerPal はプリンターに接続できませんでした（{{reason}}）。IP アドレス、シリアル番号、アクセスコード、およびプリンターの電源が入っているかを確認してください。',
       },
       printer_publishing: {
         title: 'プリンターがステータスを送信中',

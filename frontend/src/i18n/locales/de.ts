@@ -756,6 +756,8 @@ export default {
       plateChangerShowCountHelp: 'Ist der Plattenwechsler leer, zeigt die Karte das trotzdem an.',
       fromPrinterSettings: 'Aus Druckereinstellungen',
       modelOptional: 'Modell (optional)',
+      brand: 'Marke',
+      modelNamePlaceholder: 'Modellname',
       saveChanges: 'Änderungen speichern',
       hostPlaceholder: '192.168.1.100 oder drucker.local',
       seriesGroup: '{{series}}-Serie',
@@ -9250,6 +9252,11 @@ export default {
         pass: "LayerPal empfängt Druckerstatus über die lokale FlashForge-API.",
         fail: "LayerPal empfängt derzeit keinen Druckerstatus. Prüfe gespeicherte IP-Adresse, Seriennummer und Geräteschlüssel und starte den Druckermonitor bei Bedarf neu.",
         skip: "Nicht geprüft — dieser Druckermonitor läuft noch nicht.",
+      },
+      driver_connection: {
+        title: 'Druckerverbindung',
+        pass: 'Der Drucker hat über seinen Treiber geantwortet.',
+        fail: 'LayerPal konnte keine Verbindung zum Drucker herstellen ({{reason}}). Prüfe IP-Adresse, Seriennummer und Zugangscode und ob der Drucker eingeschaltet ist.',
       },
       printer_publishing: {
         title: 'Drucker sendet Statusmeldungen',

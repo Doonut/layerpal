@@ -723,6 +723,8 @@ export default {
       plateChangerShowCountHelp: '플레이트 체인저가 비어 있으면 카드에 항상 표시됩니다.',
       fromPrinterSettings: '프린터 설정에서',
       modelOptional: '모델 (선택사항)',
+      brand: '브랜드',
+      modelNamePlaceholder: '모델 이름',
       saveChanges: '변경사항 저장',
       hostPlaceholder: '192.168.1.100 또는 printer.local',
       seriesGroup: '{{series}} 시리즈',
@@ -9580,6 +9582,11 @@ export default {
         pass: "LayerPal이 FlashForge 로컬 API에서 프린터 상태를 수신하고 있습니다.",
         fail: "LayerPal이 현재 프린터 상태를 수신하지 못하고 있습니다. 저장된 IP 주소, 일련번호, 장치 키를 확인한 다음 필요하면 프린터 모니터를 다시 시작하세요.",
         skip: "확인하지 않음 — 이 프린터 모니터가 아직 실행 중이 아닙니다.",
+      },
+      driver_connection: {
+        title: '프린터 연결',
+        pass: '프린터가 드라이버를 통해 응답했습니다.',
+        fail: 'LayerPal이 프린터에 연결하지 못했습니다({{reason}}). IP 주소, 일련번호, 액세스 코드와 프린터 전원이 켜져 있는지 확인하세요.',
       },
       printer_publishing: {
         title: '프린터가 상태를 게시 중',

@@ -430,6 +430,12 @@ export const handlers = [
   // Discovery
   // ========================================================================
 
+  // Bambu Lab only, so the add-printer form looks as it always has unless a
+  // test adds brands.
+  http.get('/api/v1/printers/vendors', () => {
+    return HttpResponse.json([{ vendor: 'bambu', display_name: 'Bambu Lab', models: [] }]);
+  }),
+
   http.get('/api/v1/discovery/info', () => {
     return HttpResponse.json({
       is_docker: false,

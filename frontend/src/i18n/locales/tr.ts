@@ -756,6 +756,8 @@ export default {
       plateChangerShowCountHelp: 'Plaka değiştirici boşken kart bunu yine de gösterir.',
       fromPrinterSettings: 'Yazıcı ayarlarından',
       modelOptional: 'Model (isteğe bağlı)',
+      brand: 'Marka',
+      modelNamePlaceholder: 'Model adı',
       saveChanges: 'Değişiklikleri Kaydet',
       hostPlaceholder: '192.168.1.100 veya yazici.local',
       seriesGroup: '{{series}} Serisi',
@@ -9189,6 +9191,11 @@ export default {
         pass: "LayerPal, FlashForge yerel API’den yazıcı durumunu alıyor.",
         fail: "LayerPal şu anda yazıcı durumunu almıyor. Kayıtlı IP adresini, seri numarasını ve cihaz anahtarını kontrol edin; gerekirse yazıcı izleyicisini yeniden başlatın.",
         skip: "Kontrol edilmedi — bu yazıcı izleyicisi henüz çalışmıyor.",
+      },
+      driver_connection: {
+        title: 'Yazıcı bağlantısı',
+        pass: 'Yazıcı sürücüsü üzerinden yanıt verdi.',
+        fail: 'LayerPal yazıcıya bağlanamadı ({{reason}}). IP adresini, seri numarasını ve erişim kodunu ve yazıcının açık olduğunu kontrol edin.',
       },
       printer_publishing: {
         title: 'Yazıcı durum yayını yapıyor',

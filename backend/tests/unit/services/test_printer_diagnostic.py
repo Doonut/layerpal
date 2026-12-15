@@ -622,6 +622,89 @@ class TestFlashForgePrinter:
         assert s["flashforge_polling"] == "fail"
 
 
+class TestVendorChecks:
+    """The brand decides which checks run, before and after a printer is saved."""
+
+    async def test_adding_a_flashforge_printer_runs_its_checks(self):
+        with _Env(flashforge_connection_success=True):
+            result = await run_connection_diagnostic(
+                "192.168.1.50", serial_number="SN1", access_code="key", vendor="flashforge"
+            )
+        s = _statuses(result)
+        assert "port_mqtt" not in s
+        assert s["flashforge_auth"] == "pass"
+        # Not saved yet, so nothing is polling it.
+        assert s["flashforge_polling"] == "skip"
+        assert result.printer_id is None
+
+    async def test_saved_printer_vendor_wins_over_model(self):
+        printer = _printer(model=None)
+        printer.vendor = "flashforge"
+        with _Env(state=_state(connected=True)):
+            result = await run_connection_diagnostic("192.168.1.50", printer=printer)
+        assert "flashforge_auth" in _statuses(result)
+
+    async def test_bambu_is_the_default(self):
+        with _Env():
+            result = await run_connection_diagnostic("192.168.1.50", vendor=None)
+        assert "port_mqtt" in _statuses(result)
+
+    async def test_other_brands_are_checked_through_their_driver(self):
+        from backend.app.services.printer_drivers import DriverSpec, PrinterCapabilities, register_driver, registry
+
+        seen = {}
+
+        async def probe(settings):
+            seen["settings"] = settings
+            return {"success": False, "state": None, "model": None, "reason": "bad_key"}
+
+        register_driver(
+            DriverSpec(
+                vendor="testbrand",
+                display_name="Test Brand",
+                create=lambda settings, callbacks: None,
+                probe=probe,
+                capabilities=lambda model: PrinterCapabilities(),
+            )
+        )
+        try:
+            with _Env():
+                result = await run_connection_diagnostic(
+                    "192.168.1.50", serial_number="SN9", access_code="k", vendor="testbrand"
+                )
+        finally:
+            registry._drivers.pop("testbrand", None)
+        check = _check(result, "driver_connection")
+        assert check.status == "fail"
+        assert check.params == {"reason": "bad_key"}
+        assert result.overall == "problems"
+        assert "port_mqtt" not in _statuses(result)
+        assert seen["settings"].serial_number == "SN9"
+        assert seen["settings"].access_code == "k"
+
+    async def test_a_driver_probe_that_raises_is_a_failed_check(self):
+        from backend.app.services.printer_drivers import DriverSpec, PrinterCapabilities, register_driver, registry
+
+        async def probe(settings):
+            raise OSError("no route to host")
+
+        register_driver(
+            DriverSpec(
+                vendor="testbrand",
+                display_name="Test Brand",
+                create=lambda settings, callbacks: None,
+                probe=probe,
+                capabilities=lambda model: PrinterCapabilities(),
+            )
+        )
+        try:
+            with _Env():
+                result = await run_connection_diagnostic("192.168.1.50", vendor="testbrand")
+        finally:
+            registry._drivers.pop("testbrand", None)
+        assert _check(result, "driver_connection").status == "fail"
+
+
 class TestExternalStorageCheck:
     """Install step 4 — "Store sent files on external storage".
 

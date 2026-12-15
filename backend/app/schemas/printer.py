@@ -192,6 +192,9 @@ class PrinterVendorResponse(BaseModel):
 
     vendor: str
     display_name: str
+    # Models the add-printer form offers; empty means type it in. The form
+    # keeps its own grouped list for Bambu Lab.
+    models: list[str] = []
 
 
 class PlateDetectionROI(BaseModel):
@@ -918,6 +921,8 @@ class DiagnosticRequest(BaseModel):
     ip_address: str
     serial_number: str | None = None
     access_code: str | None = None
+    # The brand being added, so its own checks run. Bambu when omitted.
+    vendor: str | None = Field(default=None, max_length=32)
 
 
 class PrinterFilesDownloadRequest(BaseModel):
