@@ -8,7 +8,7 @@ body:
       value: |
         Thanks for suggesting a feature for LayerPal! Please fill out the form below.
 
-        Asking for a new printer brand or model? Name the model and how it talks to the network (MQTT, HTTP, a TCP protocol, Moonraker...).
+        Asking for a new printer brand or model? Use the **New printer brand** template instead.
 
   - type: textarea
     id: problem

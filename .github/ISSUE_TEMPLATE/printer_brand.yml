@@ -1,0 +1,60 @@
+name: New printer brand
+description: Ask for, or offer to write, a driver for a printer brand or model LayerPal doesn't support yet
+title: "[Printer]: "
+labels: ["printer-brand"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        LayerPal supports a brand through a driver, usually written by someone who owns the printer. See [Adding a printer brand](https://github.com/pcamp96/layerpal/blob/main/CONTRIBUTING.md#adding-a-printer-brand) and [Writing a printer driver](https://layerpal.campanale.me/docs/contributing/drivers).
+
+        Don't paste access codes, serial numbers or other secrets from your printer.
+
+  - type: input
+    id: model
+    attributes:
+      label: Brand and model
+      placeholder: Prusa Core One, Elegoo Centauri Carbon, Voron 2.4 running Klipper...
+    validations:
+      required: true
+
+  - type: input
+    id: firmware
+    attributes:
+      label: Firmware
+      description: The firmware name and version, such as Prusa Link 2.1, Klipper with Moonraker 0.9 or stock.
+    validations:
+      required: true
+
+  - type: dropdown
+    id: protocol
+    attributes:
+      label: How does it talk to the network?
+      multiple: true
+      options:
+        - Moonraker (Klipper)
+        - HTTP or REST API
+        - MQTT
+        - WebSocket
+        - A raw TCP or UDP protocol
+        - Cloud only, no local API
+        - I don't know
+    validations:
+      required: true
+
+  - type: textarea
+    id: docs
+    attributes:
+      label: Protocol documentation
+      description: Links to the brand's API docs, other open source projects that talk to it (OrcaSlicer, Home Assistant integrations...), or notes from your own testing.
+
+  - type: dropdown
+    id: help
+    attributes:
+      label: Can you help?
+      options:
+        - I'll write the driver
+        - I can test a driver on my printer
+        - I'm only asking
+    validations:
+      required: true

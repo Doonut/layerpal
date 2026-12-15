@@ -2,12 +2,15 @@
 
 Thanks for your interest in LayerPal. This page explains how to set up a development copy and get a change merged.
 
+**Own a printer LayerPal doesn't support yet?** That's the contribution LayerPal needs most. Prusa, Elegoo, Klipper and Moonraker, Creality, Snapmaker, Anker and every other brand get in through a driver written by someone who owns one. See [Adding a printer brand](#adding-a-printer-brand).
+
 LayerPal is a fork of [Bambuddy](https://github.com/maziggy/bambuddy). Most of its code comes from upstream and is merged in regularly. If your change fixes something that also affects Bambuddy and isn't about other printer brands, consider sending it to Bambuddy instead; it will reach LayerPal with the next merge.
 
 ## Table of Contents
 
 - [Code of Conduct](#code-of-conduct)
 - [Before You Start](#before-you-start)
+- [Adding a printer brand](#adding-a-printer-brand)
 - [Documentation Requirements](#documentation-requirements)
 - [Getting Started](#getting-started)
 - [Development Setup](#development-setup)
@@ -28,6 +31,23 @@ Please read and follow our [Code of Conduct](CODE_OF_CONDUCT.md) to keep our com
 ## Before You Start
 
 **Start with an issue.** Before writing code, [open an issue](https://github.com/pcamp96/layerpal/issues) or comment on an existing one describing what you'd like to change, and wait for the maintainer to agree on the approach. This avoids work on changes that don't fit, such as large edits to Bambuddy code that would make upstream merges harder.
+
+## Adding a printer brand
+
+Every printer in LayerPal is handled by a driver for its brand, in [`backend/app/services/printer_drivers/`](backend/app/services/printer_drivers). A driver is one small module: it connects to the printer, reports its status in LayerPal's `PrinterState`, and says which features the printer has. The dashboard, queue, notifications, Add Printer form and iPhone app then work with it unchanged.
+
+1. **Open an issue** with the [new printer brand template](https://github.com/pcamp96/layerpal/issues/new?template=printer_brand.yml): the model, its firmware, and how it talks to the network.
+2. **Write the client** in `backend/app/services/<brand>_local.py`, the protocol code and the conversion into `PrinterState`.
+3. **Write the driver** in `backend/app/services/printer_drivers/<brand>.py`: `create`, `probe`, `capabilities`, a `DriverSpec` with your brand key, display name and `models`, and a `register()` function. [`flashforge.py`](backend/app/services/printer_drivers/flashforge.py) is the one to copy.
+4. **Register it** in `_ensure_builtin_drivers()` in [`registry.py`](backend/app/services/printer_drivers/registry.py). The brand then appears in the Add Printer form, with its models, and the form's connection check uses your `probe`.
+5. **Test it**: unit tests in `backend/tests/unit/services/` built from responses you recorded from your printer, and a real print watched from start to finish.
+
+Two rules keep drivers from making upstream merges harder:
+
+- Keep your changes inside the driver layer and your own files. Don't add brand branches to Bambuddy's code; if the contract is missing something your printer needs, say so in the issue and we'll extend it.
+- Turn on only the `PrinterCapabilities` your printer really supports. Everything else stays hidden for it.
+
+Never commit access codes, serial numbers, IP addresses or camera snapshots from your printers; replace them with made-up values in test fixtures. The full guide, with the contract method by method, is [Writing a printer driver](https://layerpal.campanale.me/docs/contributing/drivers).
 
 ## Documentation Requirements
 
