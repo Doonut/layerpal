@@ -19,7 +19,6 @@ import ssl
 import subprocess
 import sys
 from pathlib import Path
-from types import SimpleNamespace
 
 from backend.app.models.printer import Printer
 from backend.app.schemas.printer import DiagnosticCheck, PrinterDiagnosticResult
@@ -564,15 +563,15 @@ async def _run_driver_diagnostic(
     from backend.app.services.printer_drivers import ConnectionSettings, get_driver_spec
 
     checks: list[DiagnosticCheck] = []
-    serial_number = serial_number or getattr(printer, "serial_number", None) or ""
-    access_code = access_code or getattr(printer, "access_code", None) or ""
+    serial: str = serial_number or getattr(printer, "serial_number", None) or ""
+    code: str = access_code or getattr(printer, "access_code", None) or ""
     try:
         spec = get_driver_spec(vendor)
         result = await spec.probe(
             ConnectionSettings(
                 ip_address=ip_address,
-                serial_number=serial_number,
-                access_code=access_code,
+                serial_number=serial,
+                access_code=code,
                 model=getattr(printer, "model", None),
             )
         )
@@ -591,7 +590,13 @@ async def _run_driver_diagnostic(
     )
 
 
-async def _run_flashforge_diagnostic(ip_address: str, printer: Printer) -> PrinterDiagnosticResult:
+async def _run_flashforge_diagnostic(
+    ip_address: str,
+    printer: Printer | None,
+    *,
+    serial_number: str | None = None,
+    access_code: str | None = None,
+) -> PrinterDiagnosticResult:
     """Run FlashForge-specific connection checks, for a saved printer or one being added."""
     checks: list[DiagnosticCheck] = []
 
@@ -604,8 +609,8 @@ async def _run_flashforge_diagnostic(ip_address: str, printer: Printer) -> Print
 
     await _append_environment_checks(checks, ip_address)
 
-    serial_number = getattr(printer, "serial_number", None)
-    access_code = getattr(printer, "access_code", None)
+    serial_number = serial_number or getattr(printer, "serial_number", None)
+    access_code = access_code or getattr(printer, "access_code", None)
     if not api_ok:
         checks.append(DiagnosticCheck(id="flashforge_auth", status="skip"))
     elif serial_number and access_code:
@@ -674,8 +679,9 @@ async def run_connection_diagnostic(
             vendor = "flashforge"
     vendor = (vendor or DEFAULT_VENDOR).strip().lower()
     if vendor == "flashforge":
-        target = printer or SimpleNamespace(id=None, serial_number=serial_number, access_code=access_code)
-        return await _run_flashforge_diagnostic(ip_address, target)
+        return await _run_flashforge_diagnostic(
+            ip_address, printer, serial_number=serial_number, access_code=access_code
+        )
     if vendor != DEFAULT_VENDOR:
         return await _run_driver_diagnostic(
             ip_address, vendor, printer=printer, serial_number=serial_number, access_code=access_code
