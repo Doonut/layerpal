@@ -7,8 +7,19 @@ tested on the **Elegoo OrangeStorm Giga** (Klipper v0.11, Moonraker v0.7.1, API
 other Klipper printers with a newer Moonraker should work too; pick or type
 their model in Add Printer.
 
-The code is in `backend/app/services/klipper_local.py` (connection, files,
-camera) and `backend/app/services/printer_drivers/klipper.py` (the driver).
+The code is in four parts, so that another Klipper printer can reuse it:
+
+- `backend/app/services/klipper_local.py`: the Moonraker client (connection,
+  status, commands, files, camera).
+- `backend/app/services/klipper_hardware.py`: works out from Klipper's objects
+  and `printer.cfg` settings what a printer has (heaters, fans, lights,
+  filament sensors, probe, macros) and builds the G-code to set them. It
+  knows nothing about any one model.
+- `backend/app/services/klipper_models.py`: what Klipper doesn't say about a
+  particular model, such as where each bed zone lies. See
+  [Adding another Klipper printer](#adding-another-klipper-printer).
+- `backend/app/services/printer_drivers/klipper.py`: the driver: its
+  capabilities and how a model is matched.
 
 ## Adding a printer
 
@@ -32,9 +43,17 @@ In Add Printer, choose **Klipper (Moonraker)** as the brand and enter:
 |---|---|
 | Live status, progress, layers, remaining time | Moonraker WebSocket (`printer.objects.subscribe`), with HTTP polling while it reconnects |
 | Pause, resume, cancel | `/printer/print/pause`, `/resume`, `/cancel` |
-| Nozzle and bed temperatures | `M104` and `M140` through `/printer/gcode/script`. The Giga's `M140` macro sets all four bed zones; the card shows the first (`heater_bed`) |
-| Light | `SET_PIN` on the printer's light pin (`output_pin caselight` on the Giga) |
+| Nozzle and bed temperatures | `M104` for the first print head. A bed in zones gets `SET_HEATER_TEMPERATURE` for every zone, a single bed `M140` |
+| Bed zones | The card shows the zones as they lie on the bed and sets each with `SET_HEATER_TEMPERATURE` (see [Bed zones](#bed-zones)) |
+| Several print heads | Each head's temperature, set one by one (`extruder`, `extruder1`, ...) |
+| Fans | Every fan Klipper has, named by what it does. Part-cooling fans can be set (`M106`, `SET_FAN_SPEED` or `SET_PIN`); hotend and electronics fans are only shown, Klipper runs them |
+| Filament sensor | Whether there is filament, and switching the sensor off and on (`SET_FILAMENT_SENSOR`) |
+| Light | `SET_PIN` on every light pin (the Giga's `caselight`, and one per extra head) |
 | Print speed | `M220` with the same percentages as Bambu's four speed modes |
+| Skipping objects | `EXCLUDE_OBJECT` when the printer has `[exclude_object]` and the file names its objects (OrcaSlicer with *Exclude objects* on) |
+| Moving the print head and bed, homing | `G91`/`G1`/`G90` and `G28`, refused while printing and before the axes are homed. Extruding needs the nozzle at 170 °C or more |
+| Maintenance | Homing, `Z_TILT_ADJUST`, `QUAD_GANTRY_LEVEL`, `BED_MESH_CALIBRATE`, `SAVE_CONFIG`, motors off, firmware restart and the printer's own macros, as far as the printer has them (see [Maintenance](#maintenance)) |
+| Clearing errors | `FIRMWARE_RESTART` when Klipper has shut down |
 | Upload and print from the queue | `/server/files/upload`, then `/printer/print/start` |
 | File list, download, delete, storage | `/server/files/directory`, `/server/files/gcodes/...` |
 | Camera | The first webcam in `/server/webcams/list`, else `/webcam/?action=stream` and `?action=snapshot` (the Giga's list is empty, but its camera is there) |
@@ -51,13 +70,57 @@ These stay off on a Klipper printer's card and their routes refuse it:
 
 - AMS-style filament slots, filament drying, K-profiles, and Bambu's AI
   print options and calibration.
-- Chamber heater (the Giga has none).
-- Skipping objects, Z jog and homing from LayerPal.
-- Clearing errors: a shut-down Klipper needs a firmware restart, done on the
-  printer or in Fluidd.
+- A chamber heater, unless the printer has one (a `heater_generic` named
+  `chamber`). The Giga has none.
+- The skip-objects picture of the plate: the list of objects works, the image
+  of which is where needs Bambu's plate files.
+- Elegoo's power-loss recovery (`RESUME_INTERRUPTED`). It needs G-code that
+  records the file and every layer's height, which only Elegoo's own slicer
+  profile writes, and it is started from the printer's screen.
 - 3MF plate previews of stored files. File thumbnails show when the slicer put
   them in the G-code and Moonraker found them; OrcaSlicer 2.5 files on the
   Giga have none.
+
+## Bed zones
+
+The Giga's 800 × 800 mm bed is heated in four zones: `heater_bed` at the front
+left and `heater_generic heater_bed1`, `heater_bed2` and `heater_bed3` going
+clockwise. The bed tile on the card shows them as a small map, lit where a
+zone heats, and the hottest heating zone's temperature. Its popover sets all
+zones at once or each on its own.
+
+A print heats only the zones under the part (see below). Setting a zone by
+hand is for warming the part of the bed you are about to use, or switching a
+zone off.
+
+## Several print heads
+
+The Giga takes up to four print heads on one gantry, each with its own board:
+`extruder` to `extruder3`, each with a hotend fan, a part-cooling fan on
+`output_pin fan1` to `fan4` and a light. LayerPal reads which heads are fitted
+from Klipper, so a second head shows on the card as soon as it is in
+`printer.cfg`. The nozzle tile then shows every head's temperature and sets
+each. The queue doesn't choose heads: the G-code does, as the slicer wrote it.
+
+## Maintenance
+
+The wrench on the card lists what the printer can run by hand:
+
+- **Calibration**: homing, gantry levelling (`Z_TILT_ADJUST` or
+  `QUAD_GANTRY_LEVEL`, whichever the printer has) and a bed mesh (when it has
+  a probe).
+- **System**: saving calibration results (`SAVE_CONFIG`, offered only when
+  there are results to save), switching the motors off, restarting the
+  firmware.
+- **Macros**: the printer's own `[gcode_macro]`s, with their descriptions.
+  Helpers aren't listed: names starting with `_`, G-, M- and T-code
+  overrides, the print start, end, pause, resume and cancel macros, and the
+  ones a model's profile hides.
+
+Each asks before it runs, and none runs while printing. Moonraker answers a
+G-code command only when it has finished, so a long one (a bed mesh takes
+minutes on the Giga) is sent and left running. Until Klipper has finished it,
+the list offers only the firmware restart, which stops it.
 
 ## Files: 3MF in, G-code on the printer
 
@@ -115,11 +178,49 @@ bed temperature (High Temp or Textured PEI Plate: 60 °C for PLA; Cool Plate:
 - Uploads go over HTTP with a timeout of a minute plus the time to send the file
   at 100 kB/s, so large files on slow Wi-Fi have room.
 
+## Adding another Klipper printer
+
+Most Klipper printers need nothing added: LayerPal reads the printer's objects
+(`/printer/objects/list`) and its `printer.cfg` settings (the `configfile`
+object) when it connects, and finds:
+
+| Klipper object | Shown as |
+|---|---|
+| `extruder`, `extruder1`, ... | Print heads 1, 2, ... |
+| `heater_bed` | The bed |
+| `heater_generic` with `chamber` in its name | A chamber heater |
+| `temperature_sensor` with `chamber` in its name | The chamber temperature |
+| `fan` | The part-cooling fan |
+| `fan_generic`, `heater_fan`, `controller_fan`, `temperature_fan` | Fans: settable, hotend, electronics, and shown only |
+| `output_pin` named like a light (`caselight`, `chamber_light`, `led`, ...) | The light |
+| `filament_switch_sensor`, `filament_motion_sensor` | Filament sensors |
+| `probe`, `bltouch`, `beacon`, `cartographer`, ... | A probe, which allows a bed mesh |
+| `z_tilt`, `quad_gantry_level`, `exclude_object` | The matching maintenance actions, skipping objects |
+| `gcode_macro` | Macros |
+
+What Klipper can't say goes in a model profile in
+`backend/app/services/klipper_models.py`:
+
+- `bed_zones`: which heaters are zones of one bed, where each lies and the part
+  of the bed it covers.
+- `head_fan_pins`: output pins that are a print head's part-cooling fan, for
+  printers whose `M106` sets a pin (the Giga's `fan1` to `fan4`).
+- `light_pins`: light pins with names LayerPal doesn't guess.
+- `hidden_macros`: macros not to offer, such as helpers the printer's screen
+  runs.
+
+Add the profile to `PROFILES`. Its name is then offered as a model in Add
+Printer, and a printer with that model gets the profile. Record the printer's
+answers for the tests the way `backend/tests/_fixtures/moonraker_giga/` does
+(with made-up addresses and serials) and test discovery against them, as
+`backend/tests/unit/services/test_klipper_hardware.py` does for the Giga.
+
 ## Endpoints
 
 `/server/info`, `/printer/info`, `/machine/system_info`, `/printer/objects/list`,
-`/printer/objects/query`, the WebSocket at `/websocket`,
-`/printer/print/start|pause|resume|cancel`, `/printer/gcode/script`,
+`/printer/objects/query` (once with `configfile=settings` on connecting), the
+WebSocket at `/websocket`, `/printer/print/start|pause|resume|cancel`,
+`/printer/gcode/script`, `/printer/firmware_restart`,
 `/server/files/upload`, `/server/files/directory`, `/server/files/metadata`,
 `/server/files/gcodes/<path>` (GET and DELETE) and `/server/webcams/list`.
 
