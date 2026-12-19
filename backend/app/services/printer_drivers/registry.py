@@ -8,6 +8,7 @@ guessing from a model name.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Awaitable, Callable
 from dataclasses import dataclass
 from typing import Any
@@ -60,6 +61,10 @@ class DriverSpec:
     access_code_max_length: int = 20
     # The address may carry a port ("host:7125").
     address_has_port: bool = False
+    # The slicer sidecar that slices for this brand's printers
+    # ("orcaslicer" or "bambu_studio"), whatever the ``preferred_slicer``
+    # setting says. None: the setting decides.
+    slicer: str | None = None
 
 
 _drivers: dict[str, DriverSpec] = {}
@@ -117,6 +122,28 @@ def vendor_for_model(model: str | None) -> str | None:
         if spec.matches_model is not None and spec.matches_model(model):
             return spec.vendor
     return None
+
+
+def slicer_for_printer_profile(profile_json: str | None) -> str | None:
+    """The slicer a brand's driver names for the printer profile being sliced for.
+
+    The profile's ``printer_model`` says which printer it is ("Elegoo
+    OrangeStorm Giga"). None when no driver claims that model, or the driver
+    leaves the choice to the ``preferred_slicer`` setting.
+    """
+    try:
+        profile = json.loads(profile_json or "")
+    except ValueError:
+        return None
+    if not isinstance(profile, dict):
+        return None
+    model = profile.get("printer_model")
+    if not isinstance(model, str) or not model.strip():
+        return None
+    vendor = vendor_for_model(model)
+    if vendor is None:
+        return None
+    return get_driver_spec(vendor).slicer
 
 
 def note_printer_address(ip_address: str, vendor: str) -> None:

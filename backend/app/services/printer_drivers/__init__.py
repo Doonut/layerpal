@@ -24,6 +24,7 @@ from backend.app.services.printer_drivers.registry import (
     note_printer_address,
     printer_files_at,
     register_driver,
+    slicer_for_printer_profile,
     vendor_for_model,
     vendor_of,
 )
@@ -47,6 +48,7 @@ __all__ = [
     "note_printer_address",
     "printer_files_at",
     "register_driver",
+    "slicer_for_printer_profile",
     "vendor_for_model",
     "vendor_of",
 ]

@@ -86,11 +86,19 @@ it judges it like any other printer then.
 
 Bambu Studio has no Giga profile. OrcaSlicer has one (*Elegoo OrangeStorm Giga
 0.6 nozzle*, with its process and filament profiles), so slicing for the Giga
-needs the OrcaSlicer sidecar (`orca-slicer-api`). Its printer list only offers
-Bambu Lab profiles, so import the Giga's printer, process and filament
-profiles, fully expanded, as local presets and slice with those. Set the bed
-type in the process: it decides the bed temperature (Textured PEI Plate: 60 °C
-for PLA; Cool Plate: 35 °C).
+needs the OrcaSlicer sidecar (`orca-slicer-api`). A slice whose printer profile
+is for the Giga (`printer_model` "Elegoo OrangeStorm Giga") always goes to the
+OrcaSlicer sidecar, even when Settings → Slicer prefers Bambu Studio, so
+Bambu printers can keep slicing with Bambu Studio on the same install. Set the
+OrcaSlicer sidecar's address there (or `SLICER_API_URL`).
+
+The sidecar's printer list only offers Bambu Lab profiles, so import the
+Giga's printer, process and filament profiles, fully expanded (no `inherits`),
+as local presets and slice with those. Keep the printer profile's name,
+*Elegoo OrangeStorm Giga 0.6 nozzle*: the process and filament profiles list
+it as the printer they fit. Set the bed type in the process: it decides the
+bed temperature (High Temp or Textured PEI Plate: 60 °C for PLA; Cool Plate:
+35 °C).
 
 ## Things to know
 
