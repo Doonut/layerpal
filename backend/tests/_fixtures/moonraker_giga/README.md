@@ -17,6 +17,7 @@ idle, then made safe to publish:
 | `machine_system_info.json` | `GET /machine/system_info` (blank CPU serial, `wlan0` the only MAC) |
 | `printer_objects_list.json` | `GET /printer/objects/list` |
 | `printer_objects_query_idle.json` | `GET /printer/objects/query` for every object |
+| `printer_objects_query_configfile.json` | `GET /printer/objects/query?configfile=settings`, cut down to the heaters, fans, pins, sensors, probe, steppers and macros (no board ids, macros without their G-code) |
 | `server_webcams_list.json` | `GET /server/webcams/list` (empty, though the camera is at `/webcam/`) |
 | `server_history_list.json` | `GET /server/history/list` |
 | `server_files_directory_gcodes.json` | `GET /server/files/directory?path=gcodes` |

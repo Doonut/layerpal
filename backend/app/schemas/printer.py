@@ -714,6 +714,47 @@ class NextPause(BaseModel):
     minutes: int | None = None
 
 
+class HeaterStatus(BaseModel):
+    """One heater or temperature sensor of a printer that reports them one by one (Klipper)."""
+
+    # The id to set it by (POST /printers/{id}/temperature?heater=<id>).
+    id: str
+    # nozzle, bed, chamber, other (another heater) or sensor (heats nothing).
+    kind: str
+    # Print head number for nozzles (0 is head 1), zone number for bed zones.
+    index: int = 0
+    temperature: float = 0.0
+    target: float | None = None
+    max_temp: float | None = None
+    settable: bool = False
+    # Bed zones: front_left, front_right, back_left or back_right, and the part
+    # of the bed covered as fractions of it: x0, y0, x1, y1 with y = 0 at the front.
+    position: str | None = None
+    area: list[float] | None = None
+
+
+class FanStatus(BaseModel):
+    """One fan of a printer that reports them one by one (Klipper)."""
+
+    id: str
+    # part (part cooling), hotend, controller (electronics), chamber or other.
+    kind: str
+    # Print head number for part and hotend fans.
+    index: int = 0
+    # The fan's name in the printer's configuration, for fans of kind other.
+    name: str = ""
+    speed: int = 0  # percent
+    settable: bool = False
+
+
+class FilamentSensorStatus(BaseModel):
+    id: str
+    name: str = ""
+    enabled: bool = True
+    # None: the sensor doesn't say.
+    detected: bool | None = None
+
+
 class PrinterCapabilities(BaseModel):
     can_pause: bool = True
     can_resume: bool = True
@@ -735,6 +776,10 @@ class PrinterCapabilities(BaseModel):
     can_preview_files: bool = True
     can_browse_files: bool = True
     can_stream_camera: bool = True
+    # Set fans from the card (Bambu's MQTT, a driver's FanControl).
+    can_fan_control: bool = True
+    # Calibrations, restarts and macros (GET /printers/{id}/machine-actions).
+    can_machine_actions: bool = False
     unsupported_reasons: dict[str, str] = Field(default_factory=dict)
 
 
@@ -885,6 +930,12 @@ class PrinterStatus(BaseModel):
     left_aux_fan_speed: int | None = None
     # Chamber exhaust fan present (P2S/X2D External Exhaust Fan kit; airduct part id 3).
     exhaust_fan_present: bool = False
+    # Every heater, fan and filament sensor, from printers that report them one
+    # by one (Klipper: several print heads, a bed in zones). Empty for the rest,
+    # which report the fixed fields above.
+    heaters: list[HeaterStatus] = []
+    fans: list[FanStatus] = []
+    filament_sensors: list[FilamentSensorStatus] = []
     # Firmware version (from info.module[name="ota"].sw_ver)
     firmware_version: str | None = None
     # Developer LAN mode: True = enabled, False = disabled (MQTT encryption), None = unknown

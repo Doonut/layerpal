@@ -47,9 +47,13 @@ async def test_the_card_offers_what_the_giga_can_do(async_client: AsyncClient, g
         "can_pause",
         "can_resume",
         "can_stop",
+        "can_clear_errors",
         "can_set_temperature",
         "can_chamber_light",
         "can_print_speed",
+        "can_bed_jog",
+        "can_home_axes",
+        "can_machine_actions",
         "can_upload_files",
         "can_list_files",
         "can_download_files",
@@ -58,12 +62,11 @@ async def test_the_card_offers_what_the_giga_can_do(async_client: AsyncClient, g
         "can_stream_camera",
     ):
         assert caps[supported] is True, supported
+    # Fans and object skipping wait for what the printer reports (see below).
     for unsupported in (
-        "can_clear_errors",
         "can_airduct_mode",
-        "can_bed_jog",
-        "can_home_axes",
         "can_skip_objects",
+        "can_fan_control",
         "can_dry_filament",
         "can_calibrate",
         "can_preview_files",
@@ -78,8 +81,7 @@ async def test_the_card_offers_what_the_giga_can_do(async_client: AsyncClient, g
     "method,path,kwargs",
     [
         ("POST", "/airduct-mode?mode=cooling", {}),
-        ("POST", "/bed-jog?distance=1", {}),
-        ("POST", "/home-axes?axes=all", {}),
+        # Not yet known to be there: the printer hasn't reported them.
         ("GET", "/print/objects", {}),
         ("POST", "/print/skip-objects", {"json": [1]}),
         ("POST", "/drying/start?ams_id=0", {}),

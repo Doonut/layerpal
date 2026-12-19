@@ -56,12 +56,19 @@ class FakeMoonraker:
             ("GET", "/printer/info"): fixture("printer_info"),
             ("GET", "/machine/system_info"): fixture("machine_system_info"),
             ("GET", "/printer/objects/list"): fixture("printer_objects_list"),
-            ("GET", "/printer/objects/query"): fixture("printer_objects_query_idle"),
+            ("GET", "/printer/objects/query"): self.query,
             ("GET", "/server/webcams/list"): fixture("server_webcams_list"),
             ("GET", "/server/files/directory"): fixture("server_files_directory_gcodes"),
             ("GET", "/server/files/metadata"): fixture("server_files_metadata"),
         }
         self.calls: list[dict[str, Any]] = []
+
+    @staticmethod
+    def query(call: dict[str, Any]) -> httpx.Response:
+        """The idle status; printer.cfg when that is what's asked for."""
+        if "configfile=settings" in call["raw_query"]:
+            return httpx.Response(200, json=fixture("printer_objects_query_configfile"))
+        return httpx.Response(200, json=fixture("printer_objects_query_idle"))
 
     def handle(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
         parts = urlsplit(url)
@@ -381,8 +388,8 @@ class TestLiveStatus:
         client._discover_objects()
         assert client._objects["output_pin caselight"] == ["value"]
         assert client._objects["filament_switch_sensor fila"] == ["filament_detected", "enabled"]
-        # The toolhead's clock changes all the time; only homing is wanted.
-        assert client._objects["toolhead"] == ["homed_axes"]
+        # The toolhead's clock changes all the time; only homing and the active head are wanted.
+        assert client._objects["toolhead"] == ["homed_axes", "extruder"]
 
     def test_the_recorded_socket_session_gives_an_idle_state(self):
         client = make_client()
@@ -582,8 +589,219 @@ class TestActions:
         assert make_client().start_print("/parts/Bracket.gcode") is True
         assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "parts/Bracket.gcode"
 
-    def test_errors_cannot_be_cleared(self):
-        assert make_client().clear_hms_errors() is False
+    def test_a_shut_down_klipper_is_restarted_to_clear_its_error(self, moonraker):
+        moonraker.routes[("POST", "/printer/firmware_restart")] = ok()
+        client = make_client()
+        client._status = {"webhooks": {"state": "shutdown", "state_message": "MCU 'mcu1' shutdown"}}
+        assert client.clear_hms_errors() is True
+        assert len(moonraker.called("POST", "/printer/firmware_restart")) == 1
+
+    def test_a_ready_klipper_has_no_error_to_clear(self, moonraker):
+        client = make_client()
+        client._status = {"webhooks": {"state": "ready"}}
+        assert client.clear_hms_errors() is True
+        assert moonraker.called("POST", "/printer/firmware_restart") == []
+
+
+# --- The Giga's hardware -------------------------------------------------------------
+
+
+def discovered_client(moonraker, status: dict | None = None, state: str = "standby") -> KlipperLocalClient:
+    """A Giga whose objects and printer.cfg have been read, with this status applied."""
+    moonraker.routes[("POST", "/printer/gcode/script")] = ok()
+    client = make_client()
+    client._discover_objects()
+    client._status = {
+        "webhooks": {"state": "ready"},
+        "print_stats": {"state": state, "filename": "Bracket.gcode" if state != "standby" else ""},
+        **(status or {}),
+    }
+    client._apply()
+    return client
+
+
+def scripts(moonraker) -> list[str]:
+    return [c["query"]["script"] for c in moonraker.called("POST", "/printer/gcode/script")]
+
+
+class TestGigaHardware:
+    def test_the_settings_are_read_once_on_connecting(self, moonraker):
+        client = make_client()
+        client._discover_objects()
+        queries = [c["raw_query"] for c in moonraker.called("GET", "/printer/objects/query")]
+        assert queries == ["configfile=settings"]
+        assert client.hardware.heater("extruder").max_temp == 330.0
+        assert client.hardware.fan("output_pin fan1").scale == 255.0
+
+    def test_each_bed_zone_is_in_the_state(self, moonraker):
+        client = discovered_client(
+            moonraker,
+            {
+                "heater_bed": {"temperature": 21.0, "target": 0.0},
+                "heater_generic heater_bed1": {"temperature": 59.4, "target": 60.0},
+            },
+        )
+        zones = {
+            h["id"]: (h["position"], h["temperature"], h["target"]) for h in client.state.heaters if h["kind"] == "bed"
+        }
+        assert zones["heater_generic heater_bed1"] == ("front_right", 59.4, 60.0)
+        assert zones["heater_bed"] == ("front_left", 21.0, 0.0)
+        assert len(zones) == 4
+        assert client.state.temperatures["bed"] == 59.4
+        assert client.state.temperatures["bed_target"] == 60.0
+
+    def test_the_part_fan_is_fan1(self, moonraker):
+        client = discovered_client(moonraker, {"output_pin fan1": {"value": 0.4}})
+        assert client.state.cooling_fan_speed == 40
+        part = [f for f in client.state.fans if f["kind"] == "part"]
+        assert part == [
+            {"id": "output_pin fan1", "kind": "part", "index": 0, "name": "fan1", "speed": 40, "settable": True}
+        ]
+
+    def test_the_filament_sensor(self, moonraker):
+        client = discovered_client(
+            moonraker, {"filament_switch_sensor fila": {"filament_detected": True, "enabled": True}}
+        )
+        assert client.state.filament_sensors == [
+            {"id": "filament_switch_sensor fila", "name": "fila", "enabled": True, "detected": True}
+        ]
+
+    def test_capabilities_once_connected(self, moonraker):
+        client = make_client()
+        assert client.capabilities is None
+        client._discover_objects()
+        caps = client.capabilities
+        assert caps.fan_control and caps.skip_objects and caps.motion and caps.machine_actions and caps.chamber_light
+        assert not caps.chamber_temperature
+
+    def test_one_zone_is_set_by_its_name(self, moonraker):
+        client = discovered_client(moonraker)
+        assert client.set_heater("heater_generic heater_bed2", 60) is True
+        assert scripts(moonraker) == ["SET_HEATER_TEMPERATURE HEATER=heater_bed2 TARGET=60"]
+
+    def test_an_unknown_heater_is_not_set(self, moonraker):
+        client = discovered_client(moonraker)
+        assert client.set_heater("extruder3", 200) is False
+        assert scripts(moonraker) == []
+
+    def test_the_whole_bed_is_every_zone(self, moonraker):
+        client = discovered_client(moonraker)
+        assert client.set_temperature("bed", 55) is True
+        assert scripts(moonraker) == [
+            "SET_HEATER_TEMPERATURE HEATER=heater_bed TARGET=55\n"
+            "SET_HEATER_TEMPERATURE HEATER=heater_bed1 TARGET=55\n"
+            "SET_HEATER_TEMPERATURE HEATER=heater_bed2 TARGET=55\n"
+            "SET_HEATER_TEMPERATURE HEATER=heater_bed3 TARGET=55"
+        ]
+
+    def test_the_nozzle_still_goes_through_m104(self, moonraker):
+        client = discovered_client(moonraker)
+        assert client.set_temperature("nozzle", 215) is True
+        assert scripts(moonraker) == ["M104 S215"]
+
+    def test_fans(self, moonraker):
+        client = discovered_client(moonraker)
+        assert client.set_fan("part", 100) is True
+        assert client.set_fan("output_pin fan1", 50) is True
+        assert client.set_fan("heater_fan heater1fan", 50) is False
+        assert scripts(moonraker) == ["SET_PIN PIN=fan1 VALUE=255", "SET_PIN PIN=fan1 VALUE=128"]
+
+    def test_the_filament_sensor_switches(self, moonraker):
+        client = discovered_client(moonraker)
+        assert client.set_filament_sensor("filament_switch_sensor fila", False) is True
+        assert client.set_filament_sensor("filament_switch_sensor other", False) is False
+        assert scripts(moonraker) == ["SET_FILAMENT_SENSOR SENSOR=fila ENABLE=0"]
+
+    def test_every_light(self, moonraker):
+        moonraker.routes[("GET", "/printer/objects/list")] = {
+            "result": {"objects": [*fixture("printer_objects_list")["result"]["objects"], "output_pin caselight1"]}
+        }
+        client = discovered_client(moonraker)
+        assert client.set_chamber_light(False) is True
+        assert scripts(moonraker) == ["SET_PIN PIN=caselight VALUE=0\nSET_PIN PIN=caselight1 VALUE=0"]
+
+
+class TestSkippingObjects:
+    EXCLUDE = {
+        "exclude_object": {
+            "objects": [
+                {"name": "CUBE_ID_0_COPY_0", "center": [100.0, 100.0], "polygon": [[90, 90], [110, 110]]},
+                {"name": "CUBE_ID_0_COPY_1", "center": [600.0, 200.0], "polygon": [[590, 190], [610, 210]]},
+            ],
+            "excluded_objects": [],
+            "current_object": "CUBE_ID_0_COPY_0",
+        }
+    }
+
+    def test_the_objects_of_a_running_print(self, moonraker):
+        client = discovered_client(moonraker, self.EXCLUDE, state="printing")
+        assert {oid: o["name"] for oid, o in client.state.printable_objects.items()} == {
+            1: "CUBE_ID_0_COPY_0",
+            2: "CUBE_ID_0_COPY_1",
+        }
+        assert client.state.printable_objects_bbox_all == [90.0, 90.0, 610.0, 210.0]
+
+    def test_skipping_one(self, moonraker):
+        client = discovered_client(moonraker, self.EXCLUDE, state="printing")
+        assert client.skip_objects([2]) is True
+        assert scripts(moonraker) == ["EXCLUDE_OBJECT NAME=CUBE_ID_0_COPY_1"]
+        assert client.state.skipped_objects == [2]
+
+    def test_an_unknown_object_is_not_skipped(self, moonraker):
+        client = discovered_client(moonraker, self.EXCLUDE, state="printing")
+        assert client.skip_objects([2, 7]) is False
+        assert scripts(moonraker) == []
+
+    def test_what_the_printer_excluded_shows_as_skipped(self, moonraker):
+        status = {"exclude_object": {**self.EXCLUDE["exclude_object"], "excluded_objects": ["CUBE_ID_0_COPY_0"]}}
+        client = discovered_client(moonraker, status, state="printing")
+        assert client.state.skipped_objects == [1]
+
+    def test_no_objects_once_the_print_is_over(self, moonraker):
+        client = discovered_client(moonraker, self.EXCLUDE, state="printing")
+        with client._lock:
+            client._status["print_stats"] = {"state": "complete", "filename": "Bracket.gcode"}
+        client._apply()
+        assert client.state.printable_objects == {}
+        assert client.state.skipped_objects == []
+
+
+class TestMachineActions:
+    def test_long_gcode_counts_as_started_when_still_running(self, moonraker):
+        def slow(call):
+            raise httpx.ReadTimeout("still homing")
+
+        moonraker.routes[("POST", "/printer/gcode/script")] = slow
+        client = make_client()
+        assert client.send_gcode("G28") is True
+        assert moonraker.called("POST", "/printer/gcode/script")[0]["timeout"] == klipper_local.GCODE_ACCEPT_SECONDS
+        # Waiting for it (a temperature, say), the same silence is a failure.
+        assert client.moonraker.run_gcode("M104 S200") is False
+
+    def test_a_refusal_is_a_failure(self, moonraker):
+        moonraker.routes[("POST", "/printer/gcode/script")] = httpx.Response(
+            400, json={"error": {"code": 400, "message": "Must home axis first"}}
+        )
+        assert make_client().send_gcode("G1 Z5") is False
+
+    def test_calibrations_run_without_waiting(self, moonraker):
+        client = discovered_client(moonraker)
+        assert client.run_machine_action("z_tilt") is True
+        call = moonraker.called("POST", "/printer/gcode/script")[0]
+        assert call["query"]["script"] == "Z_TILT_ADJUST"
+        assert call["timeout"] == klipper_local.GCODE_ACCEPT_SECONDS
+
+    def test_firmware_restart(self, moonraker):
+        moonraker.routes[("POST", "/printer/firmware_restart")] = ok()
+        client = discovered_client(moonraker)
+        assert client.run_machine_action("firmware_restart") is True
+        assert len(moonraker.called("POST", "/printer/firmware_restart")) == 1
+
+    def test_nothing_runs_while_printing(self, moonraker):
+        client = discovered_client(moonraker, state="printing")
+        assert client.run_machine_action("bed_mesh") is False
+        assert client.run_machine_action("no_such_action") is False
+        assert scripts(moonraker) == []
 
 
 # --- Files -------------------------------------------------------------------------

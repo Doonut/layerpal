@@ -43,6 +43,10 @@ class PrinterCapabilities:
     chamber_light: bool = False
     print_speed: bool = False  # set_print_speed's four speed modes
     clear_errors: bool = False  # clear_hms_errors does something on this printer
+    motion: bool = False  # home and jog the axes through send_gcode (GcodeControl)
+    fan_control: bool = False  # set fans one by one (FanControl)
+    skip_objects: bool = False  # leave objects of the running print out (ObjectSkipping)
+    machine_actions: bool = False  # calibrations, restarts and macros (MachineActions)
     # Hardware the printer reports
     chamber_temperature: bool = False
     multi_material: bool = False  # AMS, CFS, IFS or another filament changer
@@ -161,6 +165,72 @@ class TemperatureControl(Protocol):
     def set_temperature(self, heater: str, target: int) -> bool:
         """``heater`` is ``nozzle``, ``bed`` or ``chamber``; returns False for one it lacks."""
         ...
+
+
+@runtime_checkable
+class HeaterControl(Protocol):
+    """A driver that reports each heater (``state.heaters``) and sets any of them.
+
+    For printers with more than a nozzle, a bed and a chamber: several print
+    heads, a bed in zones. ``heater_id`` is an ``id`` from ``state.heaters``.
+    """
+
+    state: PrinterState
+
+    def set_heater(self, heater_id: str, target: int) -> bool: ...
+
+
+@runtime_checkable
+class FanControl(Protocol):
+    """A driver that reports each fan (``state.fans``) and sets the ones it can."""
+
+    state: PrinterState
+
+    def set_fan(self, fan_id: str, percent: int) -> bool: ...
+
+
+@runtime_checkable
+class GcodeControl(Protocol):
+    """A driver that runs G-code it is given: homing and jogging use it.
+
+    Blocking; True once the printer runs it (homing may go on for minutes).
+    """
+
+    state: PrinterState
+
+    def send_gcode(self, gcode: str) -> bool: ...
+
+
+@runtime_checkable
+class ObjectSkipping(Protocol):
+    """A driver that fills ``state.printable_objects`` and leaves objects out of the running print."""
+
+    state: PrinterState
+
+    def skip_objects(self, object_ids: list[int]) -> bool: ...
+
+
+@runtime_checkable
+class MachineActions(Protocol):
+    """Things to run on an idle printer: calibrations, restarts, the printer's macros.
+
+    ``machine_actions`` lists them as dicts with ``id``, ``kind``, ``name``,
+    ``description``, ``needs_idle`` (moves the printer, so not while printing)
+    and ``available`` (it can run now).
+    """
+
+    def machine_actions(self) -> list[dict]: ...
+
+    def run_machine_action(self, action_id: str) -> bool: ...
+
+
+@runtime_checkable
+class FilamentSensorControl(Protocol):
+    """A driver whose filament sensors (``state.filament_sensors``) can be switched off and on."""
+
+    state: PrinterState
+
+    def set_filament_sensor(self, sensor_id: str, enabled: bool) -> bool: ...
 
 
 @runtime_checkable

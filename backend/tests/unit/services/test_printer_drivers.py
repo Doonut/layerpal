@@ -10,6 +10,7 @@ from pydantic import ValidationError
 from backend.app.schemas.printer import PrinterCreate
 from backend.app.services.bambu_mqtt import BambuMQTTClient, PrinterState
 from backend.app.services.flashforge_local import FlashForgeFiles, FlashForgeLocalClient
+from backend.app.services.klipper_hardware import discover
 from backend.app.services.klipper_local import KlipperLocalClient
 from backend.app.services.printer_drivers import (
     DEFAULT_VENDOR,
@@ -375,11 +376,14 @@ class TestKlipperDriver:
         assert caps.start_print and caps.stop_print and caps.pause_resume
         assert caps.set_temperatures and caps.chamber_light and caps.print_speed and caps.camera
         assert caps.file_upload and caps.file_list and caps.file_download and caps.file_delete
+        # Homing and jogging, a firmware restart for errors, calibrations and macros.
+        assert caps.motion and caps.send_gcode and caps.clear_errors and caps.machine_actions
         # No chamber heater, no filament changer, nothing Bambu-only.
         assert not caps.chamber_temperature
         assert not caps.multi_material
-        assert not caps.clear_errors
-        assert not caps.send_gcode
+        # Fans and object skipping depend on what the printer reports once connected.
+        assert not caps.fan_control
+        assert not caps.skip_objects
 
     def test_the_light_of_another_model_depends_on_the_printer(self):
         from backend.app.services.printer_drivers.klipper import capabilities
@@ -391,11 +395,15 @@ class TestKlipperDriver:
         manager = PrinterManager()
         client = KlipperLocalClient("192.0.2.72", "KLIPPER-1", model="Some Voron")
         client._objects_known = True
-        client._light_pin = "LED"
+        client._hardware = discover(["output_pin LED", "fan", "exclude_object", "heater_generic chamber"])
         manager._clients[6] = client
         manager._vendors[6] = "klipper"
         manager._models[6] = "Some Voron"
-        assert manager.get_capabilities(6).chamber_light is True
+        caps = manager.get_capabilities(6)
+        assert caps.chamber_light is True
+        assert caps.fan_control is True
+        assert caps.skip_objects is True
+        assert caps.chamber_temperature is True
 
     def test_files_and_camera(self, monkeypatch):
         from backend.app.services import klipper_local

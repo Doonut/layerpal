@@ -5,7 +5,7 @@ import re
 import traceback
 from collections.abc import Awaitable, Callable, Iterator
 from contextlib import contextmanager
-from typing import cast
+from typing import TypeVar, cast
 
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -49,6 +49,9 @@ from backend.app.utils.tray_ids import (
 )
 
 logger = logging.getLogger(__name__)
+
+# A driver control protocol (base.FanControl and the like), for get_driver_control.
+_Control = TypeVar("_Control")
 
 # Models that have a real chamber temperature sensor
 # Based on Home Assistant Bambu Lab integration
@@ -1116,6 +1119,16 @@ class PrinterManager:
             return None
         return client if isinstance(client, TemperatureControl) else None
 
+    def get_driver_control(self, printer_id: int, control: type[_Control]) -> _Control | None:
+        """The driver of a non-Bambu printer if it has a control of ``base``: ``FanControl``, say.
+
+        Bambu printers have their own methods for these, on ``get_client``.
+        """
+        client = self._clients.get(printer_id)
+        if client is None or self.get_vendor(printer_id) == DEFAULT_VENDOR:
+            return None
+        return client if isinstance(client, control) else None
+
     def get_client(self, printer_id: int) -> BambuMQTTClient | None:
         """The Bambu MQTT client of a printer, or None when it is not a connected Bambu printer.
 
@@ -1992,6 +2005,12 @@ def printer_state_to_dict(
         "heatbreak_fan_speed": state.heatbreak_fan_speed,
         "left_aux_fan_speed": state.left_aux_fan_speed,
         "exhaust_fan_present": state.exhaust_fan_present,
+        # Each heater, fan and filament sensor, from drivers that report them
+        # one by one (Klipper). Always present so a WebSocket merge drops ones
+        # that went away.
+        "heaters": list(getattr(state, "heaters", None) or []),
+        "fans": list(getattr(state, "fans", None) or []),
+        "filament_sensors": list(getattr(state, "filament_sensors", None) or []),
         # Chamber light state
         "chamber_light": state.chamber_light,
         # Active extruder for dual-nozzle printers (0=right, 1=left)

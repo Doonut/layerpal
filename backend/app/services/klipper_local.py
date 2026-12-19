@@ -33,7 +33,10 @@ from urllib.parse import quote
 
 import httpx
 
+from backend.app.services import klipper_hardware
 from backend.app.services.bambu_mqtt import HMSError, PrinterState
+from backend.app.services.klipper_hardware import KlipperHardware
+from backend.app.services.klipper_models import profile_for
 from backend.app.services.printer_drivers.base import CameraSource, PrinterCapabilities
 
 logger = logging.getLogger(__name__)
@@ -54,6 +57,11 @@ STALE_AFTER_SECONDS = 30.0
 # most this often; a change of state, file or connection is passed on at once.
 STATE_PUSH_INTERVAL_SECONDS = 1.0
 # Uploads get this long plus the time at a slow floor rate for their size.
+# Moonraker answers a G-code request when the G-code has finished. Homing or a
+# bed mesh can take minutes, so commands started by hand are waited for this
+# long: a refusal ("Must home axis first") comes back well within it, and a
+# command still running after it carries on.
+GCODE_ACCEPT_SECONDS = 4.0
 UPLOAD_BASE_TIMEOUT_SECONDS = 60.0
 UPLOAD_FLOOR_BYTES_PER_SECOND = 100_000
 
@@ -68,7 +76,9 @@ DEFAULT_STREAM_PATH = "/webcam/?action=stream"
 
 # Objects every Klipper printer has that the status is built from, with the
 # fields wanted (None: all). Fields are named so that values that change on
-# every tick (the toolhead's print time, say) don't flood the socket.
+# every tick (the toolhead's print time, say) don't flood the socket. The
+# heaters, fans, lights and sensors a printer has are added to these (see
+# ``klipper_hardware``).
 BASE_OBJECTS: dict[str, list[str] | None] = {
     "webhooks": ["state", "state_message"],
     "print_stats": None,
@@ -76,15 +86,13 @@ BASE_OBJECTS: dict[str, list[str] | None] = {
     "virtual_sdcard": ["progress", "is_active", "file_path"],
     "heater_bed": ["temperature", "target"],
     "extruder": ["temperature", "target"],
-    "toolhead": ["homed_axes"],
+    "toolhead": ["homed_axes", "extruder"],
     "gcode_move": ["speed_factor", "gcode_position"],
     "idle_timeout": ["state"],
     "pause_resume": ["is_paused"],
 }
-# A light is an ``output_pin`` with one of these names.
-LIGHT_PIN_NAMES = ("caselight", "case_light", "chamber_light", "chamberlight", "light", "lights", "led", "leds", "lamp")
-# Objects subscribed when the printer has them.
-OPTIONAL_OBJECT_PREFIXES = ("filament_switch_sensor ", "filament_motion_sensor ")
+LIGHT_PIN_NAMES = klipper_hardware.LIGHT_PIN_NAMES
+OPTIONAL_OBJECT_PREFIXES = klipper_hardware.FILAMENT_SENSOR_PREFIXES
 
 THREE_MF_PLATE_GCODE = re.compile(r"^Metadata/plate_(\d+)\.gcode$")
 
@@ -95,6 +103,10 @@ class MoonrakerError(Exception):
 
 class MoonrakerAuthError(MoonrakerError):
     """Moonraker wants an API key, or refused the one given."""
+
+
+class MoonrakerStillRunning(MoonrakerError):
+    """Moonraker took the request and has not answered yet: the G-code is still running."""
 
 
 # --- Helpers ---------------------------------------------------------------
@@ -184,15 +196,8 @@ def remaining_minutes(
 
 def light_pin(objects: Iterable[str]) -> str | None:
     """The ``output_pin`` that drives the printer's light, from its objects list."""
-    pins = [name.split(" ", 1)[1] for name in objects if name.startswith("output_pin ")]
-    for wanted in LIGHT_PIN_NAMES:
-        for pin in pins:
-            if pin.lower() == wanted:
-                return pin
-    for pin in pins:
-        if "light" in pin.lower():
-            return pin
-    return None
+    lights = klipper_hardware.discover(list(objects)).lights
+    return lights[0].pin if lights else None
 
 
 def printer_id_from_system_info(system_info: dict, hostname: str | None = None) -> str | None:
@@ -436,6 +441,8 @@ class Moonraker:
             response = httpx.request(
                 method, url, params=params, headers=self.headers, timeout=timeout or self.timeout, **kwargs
             )
+        except httpx.ReadTimeout as exc:
+            raise MoonrakerStillRunning(f"{method} {path} still running after {timeout or self.timeout} s") from exc
         except httpx.HTTPError as exc:
             self.forget_base_url()
             raise MoonrakerError(f"{method} {path} failed: {exc}") from exc
@@ -467,9 +474,20 @@ class Moonraker:
         status = result.get("status") if isinstance(result, dict) else None
         return status if isinstance(status, dict) else {}
 
-    def run_gcode(self, script: str) -> bool:
+    def run_gcode(self, script: str, *, wait: bool = True) -> bool:
+        """Run G-code. ``wait=False``: True once it is running, for G-code that may take minutes.
+
+        Waiting, a command that hasn't finished in 30 seconds counts as failed.
+        Not waiting, one still running after ``GCODE_ACCEPT_SECONDS`` counts as
+        started; a refusal comes back sooner and still counts as failed.
+        """
         try:
-            self.post("/printer/gcode/script", params={"script": script}, timeout=30)
+            self.post("/printer/gcode/script", params={"script": script}, timeout=30 if wait else GCODE_ACCEPT_SECONDS)
+        except MoonrakerStillRunning:
+            if not wait:
+                return True
+            logger.warning("Klipper G-code %r at %s did not finish in 30 s", script, self.address)
+            return False
         except MoonrakerError as exc:
             logger.warning("Klipper G-code %r failed at %s: %s", script, self.address, exc)
             return False
@@ -556,7 +574,7 @@ class KlipperLocalClient:
         self._lock = threading.RLock()
         self._status: dict[str, dict[str, Any]] = {}
         self._objects: dict[str, list[str] | None] = dict(BASE_OBJECTS)
-        self._light_pin: str | None = None
+        self._hardware = KlipperHardware()
         self._objects_known = False
         self._klipper_version: str = ""
         self._metadata: dict[str, Any] = {}
@@ -577,7 +595,16 @@ class KlipperLocalClient:
             return None
         from backend.app.services.printer_drivers.klipper import capabilities
 
-        return capabilities(self.model, has_light=self._light_pin is not None)
+        return capabilities(self.model, hardware=self._hardware)
+
+    @property
+    def hardware(self) -> KlipperHardware:
+        """What the printer has, as read when it connected."""
+        return self._hardware
+
+    @property
+    def _light_pin(self) -> str | None:
+        return self._hardware.lights[0].pin if self._hardware.lights else None
 
     # PrinterDriver ---------------------------------------------------------
 
@@ -635,12 +662,14 @@ class KlipperLocalClient:
         return self._post_action("/printer/print/resume")
 
     def set_chamber_light(self, on: bool) -> bool:
-        if not self._light_pin:
+        """Every light the printer has: one per print head on the Giga."""
+        if not self._hardware.lights:
             self._discover_objects()
-        if not self._light_pin:
+        if not self._hardware.lights:
             logger.warning("Klipper printer at %s has no light pin", self.ip_address)
             return False
-        ok = self.moonraker.run_gcode(f"SET_PIN PIN={self._light_pin} VALUE={1 if on else 0}")
+        script = "\n".join(klipper_hardware.light_command(light, on) for light in self._hardware.lights)
+        ok = self.moonraker.run_gcode(script)
         if ok:
             self.state.chamber_light = on
         return ok
@@ -656,22 +685,96 @@ class KlipperLocalClient:
         return ok
 
     def set_temperature(self, heater: str, target: int) -> bool:
-        """Heater targets through M104/M140, which a printer's own macros may extend.
+        """The nozzle, the whole bed or the chamber.
 
-        The Giga's M140 macro sets all four bed zones.
+        The nozzle and a one-piece bed through M104 and M140, which a
+        printer's own macros may extend. A bed in zones gets every zone by
+        name; the chamber is its first heater (a chamber sensor can't be set).
         """
+        target = int(target)
         if heater == "nozzle":
-            script = f"M104 S{int(target)}"
+            script = f"M104 S{target}"
         elif heater == "bed":
-            script = f"M140 S{int(target)}"
+            zones = self._hardware.of_kind(klipper_hardware.BED)
+            if len(zones) > 1:
+                script = "\n".join(klipper_hardware.heater_command(zone, target) for zone in zones)
+            else:
+                script = f"M140 S{target}"
+        elif heater == "chamber" and (
+            chamber := next((h for h in self._hardware.of_kind(klipper_hardware.CHAMBER) if h.settable), None)
+        ):
+            script = klipper_hardware.heater_command(chamber, target)
         else:
             logger.warning("Klipper printer %s has no %s heater LayerPal can set", self.ip_address, heater)
             return False
         return self.moonraker.run_gcode(script)
 
+    def set_heater(self, heater_id: str, target: int) -> bool:
+        """One heater by its id in ``state.heaters``: a print head, a bed zone."""
+        heater = self._hardware.heater(heater_id)
+        if heater is None or not heater.settable:
+            logger.warning("Klipper printer %s has no heater %r to set", self.ip_address, heater_id)
+            return False
+        return self.moonraker.run_gcode(klipper_hardware.heater_command(heater, target))
+
+    def set_fan(self, fan_id: str, percent: int) -> bool:
+        """A fan by its id in ``state.fans``, or ``part`` for print head 1's part-cooling fan."""
+        fan = self._hardware.fan(fan_id) if fan_id != "part" else self._part_fan()
+        command = klipper_hardware.fan_command(fan, percent) if fan else None
+        if command is None:
+            logger.warning("Klipper printer %s has no fan %r to set", self.ip_address, fan_id)
+            return False
+        return self.moonraker.run_gcode(command)
+
+    def set_filament_sensor(self, sensor_id: str, enabled: bool) -> bool:
+        if sensor_id not in self._hardware.filament_sensors:
+            return False
+        return self.moonraker.run_gcode(klipper_hardware.filament_sensor_command(sensor_id, enabled))
+
+    def send_gcode(self, gcode: str) -> bool:
+        """Run G-code given by hand (homing, jogging): True once it runs. Blocking."""
+        return self.moonraker.run_gcode(gcode, wait=False)
+
+    def skip_objects(self, object_ids: list[int]) -> bool:
+        """Leave objects of the running print out (Klipper's EXCLUDE_OBJECT)."""
+        names = [
+            self.state.printable_objects[oid]["name"]
+            for oid in object_ids
+            if isinstance(self.state.printable_objects.get(oid), dict)
+        ]
+        if not names or len(names) != len(object_ids):
+            return False
+        ok = self.moonraker.run_gcode("\n".join(klipper_hardware.exclude_object_command(n) for n in names))
+        if ok:
+            self.state.skipped_objects = sorted(set(self.state.skipped_objects) | set(object_ids))
+        return ok
+
     def clear_hms_errors(self) -> bool:
-        """Klipper has no error list to clear; a shut-down printer needs a firmware restart."""
-        return False
+        """Restart a shut-down Klipper (FIRMWARE_RESTART); a print error clears with the next print."""
+        klippy_state = str(self._status.get("webhooks", {}).get("state") or "").lower()
+        if klippy_state in ("shutdown", "error"):
+            return self._post_action("/printer/firmware_restart")
+        return True
+
+    def machine_actions(self) -> list[dict]:
+        with self._lock:
+            status = json.loads(json.dumps(self._status))
+        return klipper_hardware.machine_actions(self._hardware, status, self.state.state)
+
+    def run_machine_action(self, action_id: str) -> bool:
+        action = next((a for a in self.machine_actions() if a["id"] == action_id), None)
+        if action is None or not action["available"]:
+            logger.warning("Klipper action %r not available on %s", action_id, self.ip_address)
+            return False
+        if action_id == "firmware_restart":
+            return self._post_action("/printer/firmware_restart")
+        return self.moonraker.run_gcode(action["gcode"], wait=False)
+
+    def _part_fan(self) -> klipper_hardware.Fan | None:
+        return next(
+            (f for f in self._hardware.fans if f.kind == klipper_hardware.PART and f.settable),
+            None,
+        )
 
     def mark_power_off(self) -> bool:
         if not self.state.connected:
@@ -726,18 +829,19 @@ class KlipperLocalClient:
             backoff = min(backoff * 2, RECONNECT_MAX_SECONDS)
 
     def _discover_objects(self) -> None:
-        """What this printer has: its light, sensors and Klipper version."""
+        """What this printer has (see ``klipper_hardware``) and its Klipper version."""
         result = self.moonraker.get("/printer/objects/list")
         objects = result.get("objects", []) if isinstance(result, dict) else []
+        settings: dict[str, Any] = {}
+        if "configfile" in objects:
+            try:
+                config = self.moonraker.query_objects({"configfile": ["settings"]}).get("configfile", {})
+                settings = config.get("settings") if isinstance(config.get("settings"), dict) else {}
+            except MoonrakerError as exc:
+                logger.debug("Klipper settings of %s not read: %s", self.ip_address, exc)
+        self._hardware = klipper_hardware.discover(objects, settings, profile_for(self.model))
         wanted = dict(BASE_OBJECTS)
-        self._light_pin = light_pin(objects)
-        if self._light_pin:
-            wanted[f"output_pin {self._light_pin}"] = ["value"]
-        for name in objects:
-            if name.startswith(OPTIONAL_OBJECT_PREFIXES):
-                wanted[name] = ["filament_detected", "enabled"]
-        if "fan" in objects:
-            wanted["fan"] = ["speed"]
+        wanted.update(self._hardware.status_objects())
         self._objects = {name: fields for name, fields in wanted.items() if name in objects or name == "webhooks"}
         self._objects_known = True
         try:
@@ -913,12 +1017,8 @@ class KlipperLocalClient:
         if not total_layers:
             total_layers = self._total_layers_from_metadata()
 
-        extruder = status.get("extruder", {})
-        bed = status.get("heater_bed", {})
-        nozzle_temp = _number(extruder.get("temperature"))
-        nozzle_target = _number(extruder.get("target"))
-        bed_temp = _number(bed.get("temperature"))
-        bed_target = _number(bed.get("target"))
+        temperatures = self._temperatures(status)
+        bed_temp = _number(temperatures.get("bed"))
 
         self.state.connected = connected
         self.state.state = mapped if connected else "unknown"
@@ -929,21 +1029,21 @@ class KlipperLocalClient:
         self.state.remaining_time = remaining_minutes(mapped, print_duration, progress, estimated)
         self.state.layer_num = layer
         self.state.total_layers = total_layers
-        self.state.temperatures = {
-            "nozzle": nozzle_temp,
-            "nozzle_target": nozzle_target,
-            "nozzle_heating": nozzle_target > nozzle_temp + 1,
-            "bed": bed_temp,
-            "bed_target": bed_target,
-            "bed_heating": bed_target > bed_temp + 1,
-        }
+        self.state.temperatures = temperatures
+        hardware = self._hardware
+        self.state.heaters = klipper_hardware.heater_status(hardware, status)
+        self.state.fans = klipper_hardware.fan_status(hardware, status)
+        self.state.filament_sensors = klipper_hardware.filament_sensor_status(hardware, status)
         speed_factor = _number(status.get("gcode_move", {}).get("speed_factor"), 1.0)
         self.state.speed_level = speed_percent_to_level(speed_factor * 100)
-        if self._light_pin:
-            self.state.chamber_light = _number(status.get(f"output_pin {self._light_pin}", {}).get("value")) > 0
-        fan = status.get("fan")
-        if isinstance(fan, dict):
-            self.state.cooling_fan_speed = round(_number(fan.get("speed")) * 100)
+        if hardware.lights:
+            self.state.chamber_light = any(
+                _number(status.get(light.object, {}).get("value")) > 0 for light in hardware.lights
+            )
+        part_fan = next((f for f in self.state.fans if f["kind"] == klipper_hardware.PART), None)
+        self.state.cooling_fan_speed = part_fan["speed"] if part_fan else None
+        if hardware.can_exclude_objects:
+            self._apply_objects(status, mapped)
         self.state.firmware_version = self._klipper_version or None
         self.state.sdcard = True
         self.state.raw_data = {
@@ -959,6 +1059,8 @@ class KlipperLocalClient:
             "estimated_time_seconds": int(estimated or 0),
             "filament_detected": self._filament_detected(status),
             "homed_axes": status.get("toolhead", {}).get("homed_axes"),
+            "active_extruder": status.get("toolhead", {}).get("extruder"),
+            "save_config_pending": bool(status.get("configfile", {}).get("save_config_pending")),
             "ams": [],
         }
 
@@ -996,6 +1098,36 @@ class KlipperLocalClient:
         self._last_push = time.time()
         if self.on_state_change:
             self.on_state_change(self.state)
+
+    def _temperatures(self, status: dict) -> dict[str, Any]:
+        """The nozzle, bed and chamber summary; before discovery, from extruder and heater_bed."""
+        if self._hardware.heaters:
+            return klipper_hardware.summary_temperatures(self._hardware, status)
+        extruder = status.get("extruder", {})
+        bed = status.get("heater_bed", {})
+        nozzle_temp, nozzle_target = _number(extruder.get("temperature")), _number(extruder.get("target"))
+        bed_temp, bed_target = _number(bed.get("temperature")), _number(bed.get("target"))
+        return {
+            "nozzle": nozzle_temp,
+            "nozzle_target": nozzle_target,
+            "nozzle_heating": nozzle_target > nozzle_temp + 1,
+            "bed": bed_temp,
+            "bed_target": bed_target,
+            "bed_heating": bed_target > bed_temp + 1,
+        }
+
+    def _apply_objects(self, status: dict, mapped: str) -> None:
+        """The running print's objects for skipping, from Klipper's exclude_object."""
+        if mapped not in {"RUNNING", "PAUSE"}:
+            if self.state.printable_objects or self.state.skipped_objects:
+                self.state.printable_objects = {}
+                self.state.skipped_objects = []
+                self.state.printable_objects_bbox_all = None
+            return
+        objects, skipped, bbox = klipper_hardware.printable_objects(status)
+        self.state.printable_objects = objects
+        self.state.skipped_objects = skipped
+        self.state.printable_objects_bbox_all = bbox
 
     @staticmethod
     def _completion_status(print_stats: dict) -> str:

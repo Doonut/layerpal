@@ -11,7 +11,9 @@ from __future__ import annotations
 
 from typing import Any
 
-from backend.app.services import klipper_local
+from backend.app.services import klipper_hardware, klipper_local
+from backend.app.services.klipper_hardware import KlipperHardware
+from backend.app.services.klipper_models import ORANGESTORM_GIGA, PROFILES, profile_for
 from backend.app.services.printer_drivers.base import (
     CameraSource,
     ConnectionSettings,
@@ -23,9 +25,7 @@ from backend.app.services.printer_drivers.base import (
 from backend.app.services.printer_drivers.registry import DriverSpec, register_driver
 
 VENDOR = "klipper"
-GIGA = "Elegoo OrangeStorm Giga"
-# Models whose light LayerPal knows without asking the printer.
-MODELS_WITH_LIGHT = frozenset({GIGA})
+GIGA = ORANGESTORM_GIGA.name
 
 
 def create(settings: ConnectionSettings, callbacks: PrinterCallbacks) -> PrinterDriver:
@@ -47,21 +47,43 @@ async def probe(settings: ConnectionSettings) -> dict[str, Any]:
     return await klipper_local.probe_klipper_connection(settings.ip_address, settings.access_code)
 
 
-def capabilities(model: str | None, *, has_light: bool | None = None) -> PrinterCapabilities:
+def capabilities(
+    model: str | None,
+    *,
+    hardware: KlipperHardware | None = None,
+    has_light: bool | None = None,
+) -> PrinterCapabilities:
     """What a Klipper printer can do from LayerPal.
 
-    The light depends on the printer: the Giga has one (``output_pin
-    caselight``); for other models a connected client reports whether its
-    objects list has a light pin (``has_light``).
+    Once connected, from what the printer has (``hardware``, see
+    ``klipper_hardware``): its lights, the fans that can be set, a chamber
+    heater, object exclusion. Before that, from the model's profile: a light
+    when the profile names one (the Giga's ``caselight``), or ``has_light``.
     """
-    light = has_light if has_light is not None else (model or "").strip() in MODELS_WITH_LIGHT
+    profile = profile_for(model)
+    if hardware is not None and hardware.objects:
+        light = bool(hardware.lights)
+        fans = any(fan.settable for fan in hardware.fans)
+        skip = hardware.can_exclude_objects
+        chamber = any(h.kind == klipper_hardware.CHAMBER and h.settable for h in hardware.heaters)
+    else:
+        light = has_light if has_light is not None else bool(profile and profile.light_pins)
+        fans = skip = chamber = False
     return PrinterCapabilities(
         start_print=True,
         stop_print=True,
         pause_resume=True,
+        send_gcode=True,
         set_temperatures=True,
         chamber_light=light,
         print_speed=True,
+        # FIRMWARE_RESTART brings a shut-down Klipper back.
+        clear_errors=True,
+        motion=True,
+        fan_control=fans,
+        skip_objects=skip,
+        machine_actions=True,
+        chamber_temperature=chamber,
         file_upload=True,
         file_list=True,
         file_download=True,
@@ -80,7 +102,7 @@ def camera(settings: ConnectionSettings) -> CameraSource | None:
 
 
 def matches_model(model: str | None) -> bool:
-    return (model or "").strip().lower() == GIGA.lower()
+    return profile_for(model) is not None
 
 
 SPEC = DriverSpec(
@@ -89,7 +111,7 @@ SPEC = DriverSpec(
     create=create,
     probe=probe,
     capabilities=capabilities,
-    models=(GIGA,),
+    models=tuple(profile.name for profile in PROFILES),
     other_models=True,
     files=files,
     camera=camera,
