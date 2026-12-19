@@ -68,6 +68,13 @@ sliced plates becomes `Bracket_plate1.gcode`, `Bracket_plate2.gcode` and so on.
 Starting `Bracket.3mf` plate 2 starts `Bracket_plate2.gcode`. A plain G-code
 file is stored under its own name. A 3MF without sliced G-code is refused.
 
+The Giga's bed is in four zones. Elegoo's start G-code heats the zones under
+the part (`M140 T1 S60`), but OrcaSlicer sets the bed temperature again at the
+second layer with a plain `M140 S60`, which heats every zone. When LayerPal
+takes the G-code out of a 3MF, a plain `M140`/`M190` above zero that comes
+after zoned commands is sent only to the zones still heated. A file that names
+no zone, `M140 S0`, and plain G-code uploads are left as they are.
+
 The print's job name is the stored name without `.gcode` and without the
 `_plate<n>`, which is what the queue and the archive match it by.
 
