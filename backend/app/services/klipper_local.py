@@ -21,7 +21,6 @@ import json
 import logging
 import math
 import re
-import shutil
 import tempfile
 import threading
 import time
@@ -29,7 +28,7 @@ import zipfile
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any
+from typing import IO, Any
 from urllib.parse import quote
 
 import httpx
@@ -264,18 +263,67 @@ def gcode_plates_in_3mf(path: Path) -> list[int]:
     return sorted(plates)
 
 
+# Elegoo's large printers (the OrangeStorm Giga) have a bed in zones. Their
+# start G-code heats the zones under the part with "M140 T<zone> S<temp>"; a
+# plain "M140 S<temp>" heats every zone. OrcaSlicer writes a plain one when the
+# second layer starts, which would switch on zones nothing is printed on for
+# the rest of the print.
+_BED_ZONE_COMMAND = re.compile(rb"^(M140|M190)[ \t]+T(\d+)[ \t]+S(\d+(?:\.\d+)?)", re.IGNORECASE)
+_BED_ALL_ZONES_COMMAND = re.compile(rb"^(M140|M190)[ \t]+S(\d+(?:\.\d+)?)[ \t]*(?:;[^\r\n]*)?(\r?\n)?$", re.IGNORECASE)
+
+
+def copy_gcode_narrowing_bed_zones(source: IO[bytes], target: IO[bytes]) -> int:
+    """Copy G-code, sending a plain bed temperature only to the zones the file heats.
+
+    A file that never names a bed zone is copied unchanged. Once it heats
+    zones by name, a later "M140 S<temp>" or "M190 S<temp>" above zero is
+    written as one command per zone still heated. Returns how many commands
+    were narrowed.
+    """
+    zones: list[bytes] = []
+    narrowed = 0
+    for line in source:
+        if line[:4].upper() in (b"M140", b"M190"):
+            zoned = _BED_ZONE_COMMAND.match(line)
+            if zoned:
+                zone = zoned.group(2)
+                if float(zoned.group(3)) > 0:
+                    if zone not in zones:
+                        zones.append(zone)
+                elif zone in zones:
+                    zones.remove(zone)
+            elif zones and (plain := _BED_ALL_ZONES_COMMAND.match(line)) and float(plain.group(2)) > 0:
+                command, temperature = plain.group(1).upper(), plain.group(2)
+                ending = plain.group(3) or b"\n"
+                line = b"".join(b"%s T%s S%s%s" % (command, zone, temperature, ending) for zone in zones)
+                narrowed += 1
+        target.write(line)
+    return narrowed
+
+
 def extract_plate_gcode(path: Path, plate_id: int, destination: Path) -> bool:
-    """Copy ``Metadata/plate_<plate_id>.gcode`` out of a 3MF into ``destination``."""
+    """Copy ``Metadata/plate_<plate_id>.gcode`` out of a 3MF into ``destination``.
+
+    A plain bed temperature after the start G-code heated bed zones by name is
+    narrowed to those zones (see ``copy_gcode_narrowing_bed_zones``).
+    """
     try:
         with (
             zipfile.ZipFile(path) as archive,
             archive.open(f"Metadata/plate_{plate_id}.gcode") as source,
             destination.open("wb") as target,
         ):
-            shutil.copyfileobj(source, target, 1024 * 1024)
+            narrowed = copy_gcode_narrowing_bed_zones(source, target)
     except (OSError, KeyError, zipfile.BadZipFile) as exc:
         logger.warning("Could not take plate %s G-code out of %s: %s", plate_id, path.name, exc)
         return False
+    if narrowed:
+        logger.info(
+            "Plate %s of %s: %d bed temperature command(s) sent only to the zones the file heats",
+            plate_id,
+            path.name,
+            narrowed,
+        )
     return True
 
 
