@@ -1,0 +1,701 @@
+"""The Klipper (Moonraker) client, files and probe, against recorded Giga responses.
+
+The fixtures in ``tests/_fixtures/moonraker_giga`` are real answers from an
+Elegoo OrangeStorm Giga (Moonraker v0.7.1) with addresses and file names made
+up. HTTP goes to a fake Moonraker; nothing here touches a network.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import time
+import zipfile
+from pathlib import Path
+from typing import Any
+from urllib.parse import parse_qs, urlsplit
+
+import httpx
+import pytest
+
+from backend.app.services import klipper_local
+from backend.app.services.klipper_local import (
+    KlipperFiles,
+    KlipperLocalClient,
+    Moonraker,
+    MoonrakerAuthError,
+    MoonrakerError,
+    gcode_plates_in_3mf,
+    light_pin,
+    normalize_state,
+    printer_id_from_system_info,
+    probe_klipper,
+    remaining_minutes,
+    remote_gcode_name,
+    speed_percent_to_level,
+    split_address,
+    subtask_name_for,
+)
+from backend.app.services.printer_drivers import CameraSource
+
+FIXTURES = Path(__file__).resolve().parents[2] / "_fixtures" / "moonraker_giga"
+
+
+def fixture(name: str) -> Any:
+    return json.loads((FIXTURES / f"{name}.json").read_text())
+
+
+class FakeMoonraker:
+    """Moonraker's HTTP API as a table of routes, patched over httpx."""
+
+    def __init__(self, ports_up: tuple[int, ...] = (80,)) -> None:
+        self.ports_up = ports_up
+        self.routes: dict[tuple[str, str], Any] = {
+            ("GET", "/server/info"): fixture("server_info"),
+            ("GET", "/printer/info"): fixture("printer_info"),
+            ("GET", "/machine/system_info"): fixture("machine_system_info"),
+            ("GET", "/printer/objects/list"): fixture("printer_objects_list"),
+            ("GET", "/printer/objects/query"): fixture("printer_objects_query_idle"),
+            ("GET", "/server/webcams/list"): fixture("server_webcams_list"),
+            ("GET", "/server/files/directory"): fixture("server_files_directory_gcodes"),
+            ("GET", "/server/files/metadata"): fixture("server_files_metadata"),
+        }
+        self.calls: list[dict[str, Any]] = []
+
+    def handle(self, method: str, url: str, **kwargs: Any) -> httpx.Response:
+        parts = urlsplit(url)
+        if parts.port not in self.ports_up:
+            raise httpx.ConnectError("connection refused")
+        query = {k: v[0] for k, v in parse_qs(parts.query).items()}
+        query.update({k: str(v) for k, v in (kwargs.get("params") or {}).items()})
+        call = {"method": method, "path": parts.path, "query": query, "raw_query": parts.query, **kwargs}
+        self.calls.append(call)
+        route = self.routes.get((method, parts.path))
+        if route is None and method == "GET" and parts.path.startswith("/server/files/gcodes/"):
+            route = self.routes.get(("GET", "/server/files/gcodes/*"))
+        if route is None:
+            return httpx.Response(404, json={"error": {"code": 404, "message": "Not Found"}})
+        if callable(route):
+            return route(call)
+        if isinstance(route, httpx.Response):
+            return route
+        return httpx.Response(200, json=route)
+
+    def called(self, method: str, path: str) -> list[dict[str, Any]]:
+        return [c for c in self.calls if c["method"] == method and c["path"] == path]
+
+
+@pytest.fixture(autouse=True)
+def moonraker(monkeypatch) -> FakeMoonraker:
+    """Every test gets the fake, so none can reach a real address."""
+    fake = FakeMoonraker()
+    monkeypatch.setattr(klipper_local.httpx, "get", lambda url, **kw: fake.handle("GET", url, **kw))
+    monkeypatch.setattr(klipper_local.httpx, "post", lambda url, **kw: fake.handle("POST", url, **kw))
+    monkeypatch.setattr(klipper_local.httpx, "request", lambda method, url, **kw: fake.handle(method, url, **kw))
+    return fake
+
+
+def ok(result: Any = "ok") -> httpx.Response:
+    return httpx.Response(200, json={"result": result})
+
+
+def make_3mf(path: Path, plates: dict[int, bytes]) -> Path:
+    with zipfile.ZipFile(path, "w") as archive:
+        archive.writestr("3D/3dmodel.model", "<model/>")
+        for plate, gcode in plates.items():
+            archive.writestr(f"Metadata/plate_{plate}.gcode", gcode)
+    return path
+
+
+# --- Helpers -------------------------------------------------------------------
+
+
+class TestHelpers:
+    @pytest.mark.parametrize(
+        ("address", "expected"),
+        [
+            ("192.0.2.72", ("192.0.2.72", None)),
+            ("192.0.2.72:7125", ("192.0.2.72", 7125)),
+            ("http://giga.local:80/", ("giga.local", 80)),
+            ("[2001:db8::1]:7125", ("2001:db8::1", 7125)),
+            ("2001:db8::1", ("2001:db8::1", None)),
+        ],
+    )
+    def test_split_address(self, address, expected):
+        assert split_address(address) == expected
+
+    @pytest.mark.parametrize(
+        ("raw", "state"),
+        [
+            ("standby", "IDLE"),
+            ("printing", "RUNNING"),
+            ("paused", "PAUSE"),
+            ("complete", "FINISH"),
+            ("cancelled", "FAILED"),
+            ("error", "FAILED"),
+            ("", "unknown"),
+            (None, "unknown"),
+        ],
+    )
+    def test_normalize_state(self, raw, state):
+        assert normalize_state(raw) == state
+
+    @pytest.mark.parametrize(("percent", "level"), [(50, 1), (100, 2), (124, 3), (166, 4), (75, 1), (111, 2)])
+    def test_speed_percent_to_level(self, percent, level):
+        assert speed_percent_to_level(percent) == level
+
+    def test_remaining_time_uses_the_slicer_estimate(self):
+        assert remaining_minutes("RUNNING", print_duration=600, progress=0.1, estimated_time=3600) == 50
+
+    def test_remaining_time_falls_back_to_progress(self):
+        # 10 minutes for a quarter: 30 more.
+        assert remaining_minutes("RUNNING", print_duration=600, progress=0.25, estimated_time=None) == 30
+
+    def test_no_remaining_time_when_not_printing(self):
+        assert remaining_minutes("IDLE", print_duration=600, progress=0.25, estimated_time=3600) == 0
+
+    def test_the_gigas_light_is_its_caselight_pin(self):
+        objects = fixture("printer_objects_list")["result"]["objects"]
+        assert light_pin(objects) == "caselight"
+        assert light_pin(["output_pin fan1", "output_pin beeper"]) is None
+        assert light_pin(["output_pin LED_Strip_Light"]) == "LED_Strip_Light"
+
+    def test_printer_id_from_the_mac_when_the_cpu_has_no_serial(self):
+        info = fixture("machine_system_info")["result"]
+        assert printer_id_from_system_info(info) == "KLIPPER-02005E00534A"
+
+    def test_printer_id_prefers_a_cpu_serial(self):
+        info = {"system_info": {"cpu_info": {"serial_number": "10000000abcdef12"}, "network": {}}}
+        assert printer_id_from_system_info(info) == "KLIPPER-10000000ABCDEF12"
+
+    def test_printer_id_falls_back_to_the_hostname(self):
+        assert printer_id_from_system_info({"system_info": {}}, "giga") == "KLIPPER-GIGA"
+        assert printer_id_from_system_info({}, None) is None
+
+    @pytest.mark.parametrize(
+        ("filename", "plate", "stored"),
+        [
+            ("Bracket.gcode.3mf", None, "Bracket.gcode"),
+            ("/Bracket.3mf", None, "Bracket.gcode"),
+            ("Bracket.3mf", 2, "Bracket_plate2.gcode"),
+            ("Bracket.gcode", None, "Bracket.gcode"),
+        ],
+    )
+    def test_remote_gcode_name(self, filename, plate, stored):
+        assert remote_gcode_name(filename, plate) == stored
+
+    @pytest.mark.parametrize(
+        ("filename", "job"),
+        [
+            ("Bracket.gcode", "Bracket"),
+            ("parts/Bracket_plate2.gcode", "Bracket"),
+            ("Bracket", "Bracket"),
+            (None, None),
+            ("", None),
+        ],
+    )
+    def test_subtask_name_matches_the_queue_upload(self, filename, job):
+        assert subtask_name_for(filename) == job
+
+    def test_plates_in_a_3mf(self, tmp_path):
+        path = make_3mf(tmp_path / "a.3mf", {2: b"G28\n", 1: b"G28\n"})
+        assert gcode_plates_in_3mf(path) == [1, 2]
+        assert gcode_plates_in_3mf(tmp_path / "missing.3mf") == []
+
+
+# --- HTTP ----------------------------------------------------------------------
+
+
+class TestMoonraker:
+    def test_an_address_without_a_port_tries_80_then_7125(self, moonraker):
+        moonraker.ports_up = (7125,)
+        assert Moonraker("192.0.2.72").base_url() == "http://192.0.2.72:7125"
+
+    def test_a_port_in_the_address_is_the_only_one_tried(self, moonraker):
+        moonraker.ports_up = (80, 7125)
+        api = Moonraker("192.0.2.72:7125")
+        assert api.base_url() == "http://192.0.2.72:7125"
+        assert len(moonraker.calls) == 1
+
+    def test_nothing_answering_raises(self, moonraker):
+        moonraker.ports_up = ()
+        with pytest.raises(MoonrakerError):
+            Moonraker("192.0.2.72").base_url()
+
+    def test_a_refused_api_key_raises_auth_error(self, moonraker):
+        moonraker.routes[("GET", "/server/info")] = httpx.Response(401, json={"error": {"message": "Unauthorized"}})
+        with pytest.raises(MoonrakerAuthError):
+            Moonraker("192.0.2.72", api_key="wrong").base_url()
+
+    def test_an_api_key_is_sent_as_a_header(self, moonraker):
+        Moonraker("192.0.2.72", api_key="0123456789abcdef").get("/printer/info")
+        assert all(c["headers"] == {"X-Api-Key": "0123456789abcdef"} for c in moonraker.calls)
+
+    def test_no_api_key_sends_no_header(self, moonraker):
+        Moonraker("192.0.2.72").get("/printer/info")
+        assert all(c["headers"] == {} for c in moonraker.calls)
+
+    def test_query_objects_names_fields(self, moonraker):
+        status = Moonraker("192.0.2.72").query_objects({"webhooks": ["state"], "output_pin caselight": None})
+        assert status["webhooks"]["state"] == "ready"
+        call = moonraker.called("GET", "/printer/objects/query")[0]
+        assert call["raw_query"] == "webhooks=state&output_pin%20caselight"
+
+    def test_an_error_answer_raises(self, moonraker):
+        moonraker.routes[("POST", "/printer/print/start")] = httpx.Response(
+            400, json={"error": {"code": 400, "message": "File not found"}}
+        )
+        with pytest.raises(MoonrakerError, match="File not found"):
+            Moonraker("192.0.2.72").post("/printer/print/start", params={"filename": "x.gcode"})
+
+    def test_the_camera_falls_back_to_the_usual_paths(self, moonraker):
+        # The Giga lists no webcams, but serves one behind nginx.
+        assert Moonraker("192.0.2.72").camera_source() == CameraSource(
+            stream_url="http://192.0.2.72:80/webcam/?action=stream",
+            snapshot_url="http://192.0.2.72:80/webcam/?action=snapshot",
+        )
+
+    def test_a_listed_webcam_is_used(self, moonraker):
+        moonraker.routes[("GET", "/server/webcams/list")] = {
+            "result": {
+                "webcams": [
+                    {"name": "off", "enabled": False, "stream_url": "/off/"},
+                    {"name": "cam", "stream_url": "/webcam2/?action=stream", "snapshot_url": ""},
+                ]
+            }
+        }
+        assert Moonraker("192.0.2.72").camera_source() == CameraSource(
+            stream_url="http://192.0.2.72:80/webcam2/?action=stream", snapshot_url=None
+        )
+
+
+class TestProbe:
+    def test_the_giga_answers_with_an_id(self, moonraker):
+        assert probe_klipper("192.0.2.72") == {
+            "success": True,
+            "state": "IDLE",
+            "model": None,
+            "reason": None,
+            "serial_number": "KLIPPER-02005E00534A",
+        }
+
+    def test_nothing_there(self, moonraker):
+        moonraker.ports_up = ()
+        result = probe_klipper("192.0.2.72")
+        assert result["success"] is False
+        assert result["reason"] == "unreachable"
+
+    def test_an_api_key_is_needed(self, moonraker):
+        moonraker.routes[("GET", "/server/info")] = httpx.Response(401)
+        assert probe_klipper("192.0.2.72")["reason"] == "unauthorized"
+
+    def test_klipper_not_ready_still_finds_the_printer(self, moonraker):
+        moonraker.routes[("GET", "/printer/info")] = httpx.Response(
+            503, json={"error": {"message": "Klippy Host not connected"}}
+        )
+        result = probe_klipper("192.0.2.72")
+        assert result["success"] is True
+        assert result["state"] is None
+        assert result["serial_number"] == "KLIPPER-02005E00534A"
+
+    def test_a_shut_down_klipper_is_failed(self, moonraker):
+        moonraker.routes[("GET", "/printer/objects/query")] = {
+            "result": {"status": {"webhooks": {"state": "shutdown"}, "print_stats": {"state": "standby"}}}
+        }
+        assert probe_klipper("192.0.2.72")["state"] == "FAILED"
+
+
+# --- Live status -------------------------------------------------------------------
+
+
+class Recorder:
+    def __init__(self) -> None:
+        self.states: list[str] = []
+        self.starts: list[dict] = []
+        self.completes: list[dict] = []
+        self.layers: list[int] = []
+        self.progress: list[int] = []
+        self.bed: list[float] = []
+
+
+def make_client(recorder: Recorder | None = None, model: str | None = "Elegoo OrangeStorm Giga") -> KlipperLocalClient:
+    rec = recorder or Recorder()
+    return KlipperLocalClient(
+        ip_address="192.0.2.72",
+        serial_number="KLIPPER-02005E00534A",
+        model=model,
+        on_state_change=lambda state: rec.states.append(state.state),
+        on_print_start=rec.starts.append,
+        on_print_complete=rec.completes.append,
+        on_layer_change=rec.layers.append,
+        on_print_progress=rec.progress.append,
+        on_bed_temp_update=rec.bed.append,
+    )
+
+
+def status_update(status: dict) -> str:
+    return json.dumps({"jsonrpc": "2.0", "method": "notify_status_update", "params": [status, time.time()]})
+
+
+class FakeSocket:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    def send(self, data: str) -> None:
+        self.sent.append(json.loads(data))
+
+
+def printing(filename: str = "Bracket.gcode", progress: float = 0.25, layer: int | None = 12) -> dict:
+    return {
+        "print_stats": {
+            "state": "printing",
+            "filename": filename,
+            "print_duration": 600.0,
+            "info": {"current_layer": layer, "total_layer": 80},
+        },
+        "display_status": {"progress": progress},
+    }
+
+
+class TestLiveStatus:
+    def test_an_idle_giga(self, moonraker):
+        client = make_client()
+        client._discover_objects()
+        client._poll_once()
+
+        state = client.state
+        assert state.connected is True
+        assert state.state == "IDLE"
+        assert state.temperatures["nozzle"] == pytest.approx(14.84, abs=5)
+        assert state.temperatures["bed_target"] == 0
+        assert state.chamber_light is False
+        assert state.speed_level == 2
+        assert state.firmware_version == "v0.11.0-303-g67499853-dirty"
+        assert state.raw_data["vendor"] == "klipper"
+        assert state.raw_data["ams"] == []
+        assert state.raw_data["filament_detected"] is True
+
+    def test_the_subscription_asks_for_the_gigas_light_and_sensor(self, moonraker):
+        client = make_client()
+        client._discover_objects()
+        assert client._objects["output_pin caselight"] == ["value"]
+        assert client._objects["filament_switch_sensor fila"] == ["filament_detected", "enabled"]
+        # The toolhead's clock changes all the time; only homing is wanted.
+        assert client._objects["toolhead"] == ["homed_axes"]
+
+    def test_the_recorded_socket_session_gives_an_idle_state(self):
+        client = make_client()
+        ws = FakeSocket()
+        for message in fixture("websocket_idle"):
+            client._handle_message(ws, json.dumps(message))
+        assert client.state.connected is True
+        assert client.state.state == "IDLE"
+        assert client.state.temperatures["bed"] > 0
+
+    def test_capabilities_wait_for_the_objects_list(self, moonraker):
+        client = make_client(model="Some Voron")
+        assert client.capabilities is None
+        client._discover_objects()
+        assert client.capabilities is not None
+        assert client.capabilities.chamber_light is True  # it has a caselight pin
+
+    def test_a_print_start_progress_and_completion(self):
+        rec = Recorder()
+        client = make_client(rec)
+        ws = FakeSocket()
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby"}, "webhooks": {"state": "ready"}}))
+        client._handle_message(ws, status_update(printing()))
+
+        assert client.state.state == "RUNNING"
+        assert client.state.subtask_name == "Bracket"
+        assert client.state.layer_num == 12
+        assert client.state.total_layers == 80
+        assert client.state.remaining_time == 30
+        assert len(rec.starts) == 1
+        assert rec.starts[0]["filename"] == "Bracket.gcode"
+        assert rec.starts[0]["subtask_name"] == "Bracket"
+        assert rec.layers == [12]
+        assert rec.progress == [25]
+
+        client._handle_message(ws, status_update({"print_stats": {"state": "complete"}}))
+        assert client.state.state == "FINISH"
+        assert client.state.progress == 100
+        assert [c["status"] for c in rec.completes] == ["completed"]
+        assert rec.completes[0]["subtask_name"] == "Bracket"
+
+    @pytest.mark.parametrize(("end", "status"), [("cancelled", "cancelled"), ("error", "failed")])
+    def test_a_print_that_ends_early(self, end, status):
+        rec = Recorder()
+        client = make_client(rec)
+        ws = FakeSocket()
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby"}}))
+        client._handle_message(ws, status_update(printing()))
+        client._handle_message(
+            ws, status_update({"print_stats": {"state": end, "message": "Heater extruder not heating"}})
+        )
+        assert client.state.state == "FAILED"
+        assert [c["status"] for c in rec.completes] == [status]
+        if end == "error":
+            assert client.state.hms_errors[0].description == "Heater extruder not heating"
+
+    def test_connecting_mid_print_is_not_a_print_start(self):
+        rec = Recorder()
+        client = make_client(rec)
+        client._handle_message(FakeSocket(), status_update(printing()))
+        assert client.state.state == "RUNNING"
+        assert rec.starts == []
+
+    def test_a_pause_and_resume_are_not_a_new_print(self):
+        rec = Recorder()
+        client = make_client(rec)
+        ws = FakeSocket()
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby"}}))
+        client._handle_message(ws, status_update(printing()))
+        client._handle_message(ws, status_update({"print_stats": {"state": "paused"}}))
+        assert client.state.state == "PAUSE"
+        client._handle_message(ws, status_update({"print_stats": {"state": "printing"}}))
+        assert len(rec.starts) == 1
+        assert rec.completes == []
+
+    def test_a_klipper_shutdown_is_an_error(self):
+        client = make_client()
+        ws = FakeSocket()
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby"}}))
+        client._handle_message(
+            ws,
+            status_update({"webhooks": {"state": "shutdown", "state_message": "MCU 'mcu' shutdown: Timer too close"}}),
+        )
+        assert client.state.state == "FAILED"
+        assert client.state.hms_errors[0].code == "klipper_shutdown"
+        assert "Timer too close" in client.state.hms_errors[0].description
+
+    def test_klipper_going_away_and_coming_back(self, moonraker):
+        client = make_client()
+        ws = FakeSocket()
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby"}}))
+        client._handle_message(ws, json.dumps({"jsonrpc": "2.0", "method": "notify_klippy_disconnected"}))
+        assert client.state.connected is False
+
+        client._handle_message(ws, json.dumps({"jsonrpc": "2.0", "method": "notify_klippy_ready"}))
+        assert ws.sent[-1]["method"] == "printer.objects.subscribe"
+        assert "output_pin caselight" in ws.sent[-1]["params"]["objects"]
+
+    def test_the_subscribe_reply_replaces_the_status(self):
+        client = make_client()
+        reply = fixture("websocket_idle")[1]
+        client._handle_message(FakeSocket(), json.dumps(reply))
+        assert client.state.state == "IDLE"
+
+    def test_bad_messages_are_ignored(self):
+        client = make_client()
+        client._handle_message(FakeSocket(), "not json")
+        client._handle_message(FakeSocket(), json.dumps([1, 2]))
+        assert client.state.state == "unknown"
+
+    def test_layers_from_height_when_the_gcode_reports_none(self):
+        client = make_client()
+        client._metadata_file = "Bracket.gcode"
+        client._metadata = {"layer_height": 0.3, "first_layer_height": 0.3, "object_height": 30.0}
+        ws = FakeSocket()
+        status = printing(layer=None)
+        status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
+        status["gcode_move"] = {"gcode_position": [10.0, 10.0, 3.0, 0.0]}
+        client._handle_message(ws, status_update(status))
+        assert client.state.layer_num == 10
+        assert client.state.total_layers == 100
+
+    def test_silence_makes_the_printer_stale(self):
+        client = make_client()
+        client._handle_message(FakeSocket(), status_update({"print_stats": {"state": "standby"}}))
+        client._seen()
+        assert client.check_staleness() is True
+        client._last_seen = time.time() - klipper_local.STALE_AFTER_SECONDS - 1
+        assert client.check_staleness() is False
+
+
+# --- Actions ---------------------------------------------------------------------
+
+
+class TestActions:
+    def test_pause_resume_and_cancel(self, moonraker):
+        for path in ("/printer/print/pause", "/printer/print/resume", "/printer/print/cancel"):
+            moonraker.routes[("POST", path)] = ok()
+        client = make_client()
+        assert client.pause_print() and client.resume_print() and client.stop_print()
+        assert [c["path"] for c in moonraker.calls if c["method"] == "POST"] == [
+            "/printer/print/pause",
+            "/printer/print/resume",
+            "/printer/print/cancel",
+        ]
+
+    def test_a_refused_action_returns_false(self, moonraker):
+        client = make_client()
+        assert client.pause_print() is False
+
+    @pytest.mark.parametrize(("heater", "script"), [("nozzle", "M104 S215"), ("bed", "M140 S60")])
+    def test_temperatures_use_the_printers_own_gcode(self, moonraker, heater, script):
+        moonraker.routes[("POST", "/printer/gcode/script")] = ok()
+        assert make_client().set_temperature(heater, 215 if heater == "nozzle" else 60) is True
+        assert moonraker.called("POST", "/printer/gcode/script")[0]["query"]["script"] == script
+
+    def test_there_is_no_chamber_heater(self, moonraker):
+        assert make_client().set_temperature("chamber", 40) is False
+        assert moonraker.called("POST", "/printer/gcode/script") == []
+
+    def test_the_light_is_the_caselight_pin(self, moonraker):
+        moonraker.routes[("POST", "/printer/gcode/script")] = ok()
+        client = make_client()
+        assert client.set_chamber_light(True) is True
+        assert (
+            moonraker.called("POST", "/printer/gcode/script")[0]["query"]["script"] == "SET_PIN PIN=caselight VALUE=1"
+        )
+        assert client.state.chamber_light is True
+
+    def test_no_light_pin_no_light(self, moonraker):
+        moonraker.routes[("GET", "/printer/objects/list")] = {"result": {"objects": ["webhooks", "print_stats"]}}
+        assert make_client(model="Some Voron").set_chamber_light(True) is False
+
+    def test_speed_modes_are_feed_rates(self, moonraker):
+        moonraker.routes[("POST", "/printer/gcode/script")] = ok()
+        client = make_client()
+        assert client.set_print_speed(3) is True
+        assert moonraker.called("POST", "/printer/gcode/script")[0]["query"]["script"] == "M220 S124"
+        assert client.set_print_speed(9) is False
+
+    def test_starting_a_queued_3mf_starts_its_gcode(self, moonraker):
+        moonraker.routes[("POST", "/printer/print/start")] = ok()
+        moonraker.routes[("GET", "/server/files/gcodes/*")] = httpx.Response(404)
+        assert make_client().start_print("Bracket.3mf", 1, ams_mapping=[0], bed_levelling=True) is True
+        assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "Bracket.gcode"
+
+    def test_starting_one_plate_of_several(self, moonraker):
+        moonraker.routes[("POST", "/printer/print/start")] = ok()
+        moonraker.routes[("GET", "/server/files/gcodes/*")] = lambda call: (
+            httpx.Response(206, content=b"G") if call["path"].endswith("Bracket_plate2.gcode") else httpx.Response(404)
+        )
+        assert make_client().start_print("Bracket.3mf", plate_id=2) is True
+        assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "Bracket_plate2.gcode"
+
+    def test_starting_a_stored_gcode_file(self, moonraker):
+        moonraker.routes[("POST", "/printer/print/start")] = ok()
+        assert make_client().start_print("/parts/Bracket.gcode") is True
+        assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "parts/Bracket.gcode"
+
+    def test_errors_cannot_be_cleared(self):
+        assert make_client().clear_hms_errors() is False
+
+
+# --- Files -------------------------------------------------------------------------
+
+
+def upload_route(store: list[dict]):
+    def handle(call: dict) -> httpx.Response:
+        name, reader, _ = call["files"]["file"]
+        store.append({"name": name, "data": call["data"], "content": reader.read()})
+        return httpx.Response(201, json={"result": {"item": {"path": name, "root": "gcodes"}, "action": "create_file"}})
+
+    return handle
+
+
+class TestFiles:
+    def test_a_3mf_is_stored_as_its_gcode(self, moonraker, tmp_path):
+        uploads: list[dict] = []
+        moonraker.routes[("POST", "/server/files/upload")] = upload_route(uploads)
+        source = make_3mf(tmp_path / "upload.3mf", {1: b"G28\nG1 X10\n"})
+        progress: list[tuple[int, int]] = []
+
+        assert KlipperFiles("192.0.2.72").upload(source, "/Bracket.3mf", lambda s, t: progress.append((s, t))) is True
+        assert uploads == [
+            {"name": "Bracket.gcode", "data": {"root": "gcodes", "print": "false"}, "content": b"G28\nG1 X10\n"}
+        ]
+        assert progress[-1] == (11, 11)
+
+    def test_each_plate_of_a_multi_plate_3mf(self, moonraker, tmp_path):
+        uploads: list[dict] = []
+        moonraker.routes[("POST", "/server/files/upload")] = upload_route(uploads)
+        source = make_3mf(tmp_path / "upload.3mf", {1: b"; one\n", 2: b"; two\n"})
+
+        assert KlipperFiles("192.0.2.72").upload(source, "parts/Bracket.gcode.3mf") is True
+        assert [(u["name"], u["data"].get("path"), u["content"]) for u in uploads] == [
+            ("Bracket_plate1.gcode", "parts", b"; one\n"),
+            ("Bracket_plate2.gcode", "parts", b"; two\n"),
+        ]
+
+    def test_plain_gcode_under_the_queues_3mf_name(self, moonraker, tmp_path):
+        uploads: list[dict] = []
+        moonraker.routes[("POST", "/server/files/upload")] = upload_route(uploads)
+        source = tmp_path / "job.gcode"
+        source.write_bytes(b"G28\n")
+
+        assert KlipperFiles("192.0.2.72").upload(source, "/Bracket.3mf") is True
+        assert uploads[0]["name"] == "Bracket.gcode"
+
+    def test_an_unsliced_3mf_is_refused(self, moonraker, tmp_path):
+        source = tmp_path / "model.3mf"
+        with zipfile.ZipFile(source, "w") as archive:
+            archive.writestr("3D/3dmodel.model", "<model/>")
+        assert KlipperFiles("192.0.2.72").upload(source, "/model.3mf") is False
+        assert moonraker.called("POST", "/server/files/upload") == []
+
+    def test_a_refused_upload_fails(self, moonraker, tmp_path):
+        moonraker.routes[("POST", "/server/files/upload")] = httpx.Response(
+            413, json={"error": {"message": "File too large"}}
+        )
+        source = tmp_path / "job.gcode"
+        source.write_bytes(b"G28\n")
+        assert KlipperFiles("192.0.2.72").upload(source, "/job.gcode") is False
+
+    def test_list_files(self, moonraker):
+        entries = KlipperFiles("192.0.2.72").list_files("/")
+        assert [e["name"] for e in entries] == [
+            "EOGiga1_0.6_3DBenchy_PLA0.3_28m40s.gcode",
+            "Bracket_x12_EOGiga1_0.6_PLA_0.3_1d15h37m.gcode",
+        ]
+        assert entries[0]["is_directory"] is False
+        assert entries[0]["size"] == 1266500
+        assert moonraker.called("GET", "/server/files/directory")[0]["query"]["path"] == "gcodes"
+
+    def test_list_a_folder(self, moonraker):
+        KlipperFiles("192.0.2.72").list_files("/parts/")
+        assert moonraker.called("GET", "/server/files/directory")[0]["query"]["path"] == "gcodes/parts"
+
+    def test_storage(self, moonraker):
+        assert KlipperFiles("192.0.2.72").storage_info() == {"used_bytes": 5387440128, "free_bytes": 23867465728}
+
+    def test_delete(self, moonraker):
+        moonraker.routes[("DELETE", "/server/files/gcodes/parts/Bracket.gcode")] = ok({"item": {}})
+        assert KlipperFiles("192.0.2.72").delete_file("/parts/Bracket.gcode") is True
+        assert KlipperFiles("192.0.2.72").delete_file("/missing.gcode") is False
+        assert KlipperFiles("192.0.2.72").delete_file("/") is False
+
+    def test_download(self, moonraker):
+        moonraker.routes[("GET", "/server/files/gcodes/*")] = httpx.Response(200, content=b"G28\n")
+        assert KlipperFiles("192.0.2.72").download_file("/Bracket.gcode") == b"G28\n"
+
+    def test_the_largest_thumbnail(self, moonraker):
+        png = b"\x89PNG\r\n\x1a\n" + b"\x00" * 8
+        moonraker.routes[("GET", "/server/files/metadata")] = {
+            "result": {
+                "thumbnails": [
+                    {"width": 32, "height": 32, "relative_path": ".thumbs/Bracket-32x32.png"},
+                    {"width": 300, "height": 300, "relative_path": ".thumbs/Bracket-300x300.png"},
+                ]
+            }
+        }
+        moonraker.routes[("GET", "/server/files/gcodes/*")] = lambda call: (
+            httpx.Response(200, content=png) if call["path"].endswith("300x300.png") else httpx.Response(404)
+        )
+        assert KlipperFiles("192.0.2.72").thumbnail("parts/Bracket.gcode") == (png, "image/png")
+        assert moonraker.calls[-1]["path"] == "/server/files/gcodes/parts/.thumbs/Bracket-300x300.png"
+
+    def test_no_thumbnail_in_an_orca_file(self, moonraker):
+        # OrcaSlicer 2.5 files on the Giga: Moonraker found no thumbnails.
+        assert KlipperFiles("192.0.2.72").thumbnail("EOGiga1_0.6_3DBenchy_PLA0.3_28m40s.gcode") is None
+
+
+def test_progress_reader_reports_bytes_read():
+    seen: list[tuple[int, int]] = []
+    reader = klipper_local._ProgressReader(io.BytesIO(b"abcdef"), 6, lambda s, t: seen.append((s, t)))
+    reader.read(4)
+    reader.read(4)
+    assert seen == [(4, 6), (6, 6)]

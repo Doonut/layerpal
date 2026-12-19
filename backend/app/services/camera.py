@@ -19,7 +19,16 @@ import weakref
 from datetime import datetime
 from pathlib import Path
 
-from backend.app.services.flashforge_local import is_flashforge_model
+from backend.app.services.printer_drivers import (
+    DEFAULT_VENDOR,
+    CameraSource,
+    ConnectionSettings,
+    camera_source_at,
+    driver_spec_at,
+    get_driver_spec,
+    vendor_for_model,
+    vendor_of,
+)
 from backend.app.utils.ffmpeg_output import (
     FFMPEG_RTSP_LOGLEVEL,
     NO_FFMPEG_OUTPUT,
@@ -418,7 +427,11 @@ def is_chamber_image_model(model: str | None) -> bool:
 
 def _read_flashforge_mjpeg_frame_sync(ip_address: str, timeout: float) -> bytes | None:
     """Read a single JPEG frame from FlashForge's local MJPEG endpoint."""
-    url = f"http://{ip_address}:8080/?action=stream"
+    return _read_mjpeg_frame_sync(f"http://{ip_address}:8080/?action=stream", timeout)
+
+
+def _read_mjpeg_frame_sync(url: str, timeout: float) -> bytes | None:
+    """Read the first JPEG frame of an MJPEG stream."""
     try:
         with urllib.request.urlopen(url, timeout=timeout) as response:
             buffer = b""
@@ -436,13 +449,61 @@ def _read_flashforge_mjpeg_frame_sync(ip_address: str, timeout: float) -> bytes 
                 if len(buffer) > 2_000_000:
                     buffer = buffer[-1_000_000:]
     except Exception as exc:
-        logger.warning("FlashForge MJPEG frame capture failed from %s: %s", url, exc)
+        logger.warning("MJPEG frame capture failed from %s: %s", url, exc)
         return None
 
 
 async def read_flashforge_mjpeg_frame(ip_address: str, timeout: float = 15.0) -> bytes | None:
     """Read a single JPEG frame from FlashForge's local MJPEG endpoint."""
     return await asyncio.to_thread(_read_flashforge_mjpeg_frame_sync, ip_address, timeout)
+
+
+def _read_snapshot_sync(url: str, timeout: float) -> bytes | None:
+    """One JPEG from a snapshot URL (``/webcam/?action=snapshot``)."""
+    try:
+        with urllib.request.urlopen(url, timeout=timeout) as response:  # nosec B310 - the printer's own camera
+            data = response.read(10_000_000)
+    except Exception as exc:
+        logger.warning("Camera snapshot failed from %s: %s", url, exc)
+        return None
+    return data if data.startswith(JPEG_START) else None
+
+
+async def read_camera_source_frame(source: CameraSource, timeout: float = 15.0) -> bytes | None:
+    """One JPEG from a driver's HTTP camera: its snapshot URL, else the first frame of its stream."""
+    if source.snapshot_url:
+        frame = await asyncio.to_thread(_read_snapshot_sync, source.snapshot_url, timeout)
+        if frame:
+            return frame
+    if source.stream_url:
+        return await asyncio.to_thread(_read_mjpeg_frame_sync, source.stream_url, timeout)
+    return None
+
+
+async def driver_camera_source(printer) -> tuple[str, CameraSource] | None:
+    """The vendor and HTTP camera of a printer whose driver serves one (FlashForge, Klipper).
+
+    None for Bambu printers, whose cameras use RTSPS or the chamber-image
+    protocol. Asks the printer where its camera is, off the event loop.
+    """
+    vendor = vendor_of(printer)
+    if vendor == DEFAULT_VENDOR:
+        # FlashForge printers saved before vendors existed are stored as Bambu.
+        vendor = vendor_for_model(getattr(printer, "model", None)) or vendor
+    try:
+        spec = get_driver_spec(vendor)
+    except KeyError:
+        return None
+    if spec.camera is None:
+        return None
+    settings = ConnectionSettings(
+        ip_address=printer.ip_address,
+        serial_number=getattr(printer, "serial_number", "") or "",
+        access_code=getattr(printer, "access_code", "") or "",
+        model=getattr(printer, "model", None),
+    )
+    source = await asyncio.to_thread(spec.camera, settings)
+    return (vendor, source) if source else None
 
 
 def build_camera_url(ip_address: str, access_code: str, model: str | None) -> str:
@@ -736,9 +797,14 @@ async def capture_camera_frame_bytes(
     Returns:
         JPEG bytes if capture was successful, None otherwise
     """
-    if is_flashforge_model(model):
-        logger.info("Capturing camera frame bytes from %s using FlashForge MJPEG (model: %s)", ip_address, model)
-        return await read_flashforge_mjpeg_frame(ip_address, timeout=float(timeout))
+    source = (
+        await asyncio.to_thread(camera_source_at, ip_address, access_code, model)
+        if driver_spec_at(ip_address, model).camera is not None
+        else None
+    )
+    if source is not None:
+        logger.info("Capturing camera frame bytes from %s over HTTP (model: %s)", ip_address, model)
+        return await read_camera_source_frame(source, timeout=float(timeout))
 
     # A follower whose leader fails takes a turn of its own rather than
     # inheriting a failure it never had a chance to avoid — by then the leader

@@ -132,7 +132,7 @@ class PrinterBase(BaseModel):
     ip_address: str = Field(
         ...,
         max_length=253,
-        pattern=r"^(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)$",
+        pattern=r"^(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)(:\d{1,5})?$",
     )
     model: str | None = None
     # Printer driver key; GET /printers/vendors lists the valid ones.
@@ -150,10 +150,15 @@ class PrinterBase(BaseModel):
 
 
 class PrinterCreate(PrinterBase):
+    # Blank only for a brand whose driver reads an id from the printer
+    # (``DriverSpec.serial_number_required``); the create route fills it in.
+    serial_number: str = Field(default="", max_length=50)
     # access_code lives on the input shapes only — never on the default
     # PrinterResponse. Direct exposure on PRINTERS_READ would let a Viewer
-    # connect to the printer's MQTT and bypass Bambuddy's RBAC.
-    access_code: str = Field(..., min_length=1, max_length=20)
+    # connect to the printer's MQTT and bypass Bambuddy's RBAC. Required, and
+    # at most 20 characters, unless the brand's driver says otherwise
+    # (``_driver_requirements``).
+    access_code: str = Field(default="", max_length=64)
     # Input shape validates the URL; PrinterResponse serialises stored rows
     # with WLEDStoredConfig so one bad stored URL cannot break GET /printers.
     wled_config: WLEDConfig | None = None
@@ -177,13 +182,38 @@ class PrinterCreate(PrinterBase):
             raise ValueError(f"Unknown printer vendor {v!r}; expected one of: {known}")
         return normalized
 
+    @field_validator("serial_number")
+    @classmethod
+    def _normalize_serial_number(cls, v: str) -> str:
+        """Upper case and trimmed, as ``PrinterBase``; blank is checked against the brand below."""
+        return v.strip().upper()
+
     @model_validator(mode="after")
     def _vendor_from_model(self) -> "PrinterCreate":
-        """A FlashForge model added without a brand (older clients) is FlashForge."""
-        from backend.app.services.flashforge_local import is_flashforge_model
+        """A model added without a brand (older clients) belongs to the brand that claims it.
 
-        if self.vendor == "bambu" and is_flashforge_model(self.model):
-            self.vendor = "flashforge"
+        A FlashForge Creator 5 Pro is FlashForge, an Elegoo OrangeStorm Giga is Klipper.
+        """
+        from backend.app.services.printer_drivers import vendor_for_model
+
+        if self.vendor == "bambu":
+            self.vendor = vendor_for_model(self.model) or self.vendor
+        return self
+
+    @model_validator(mode="after")
+    def _driver_requirements(self) -> "PrinterCreate":
+        """What the brand's driver needs: a serial number, an access code, no port."""
+        from backend.app.services.printer_drivers import get_driver_spec
+
+        spec = get_driver_spec(self.vendor)
+        if not self.serial_number and spec.serial_number_required:
+            raise ValueError("serial_number is required")
+        if not self.access_code and spec.access_code_required:
+            raise ValueError("access_code is required")
+        if len(self.access_code) > spec.access_code_max_length:
+            raise ValueError(f"access_code must be at most {spec.access_code_max_length} characters")
+        if ":" in self.ip_address and not spec.address_has_port:
+            raise ValueError("ip_address must not include a port for this printer brand")
         return self
 
 
@@ -195,6 +225,15 @@ class PrinterVendorResponse(BaseModel):
     # Models the add-printer form offers; empty means type it in. The form
     # keeps its own grouped list for Bambu Lab.
     models: list[str] = []
+    # ``models`` are suggestions and another model may be typed in.
+    other_models: bool = False
+    # What the form must ask for. A brand that doesn't need a serial number
+    # reads an id from the printer when the field is left blank.
+    serial_number_required: bool = True
+    access_code_required: bool = True
+    access_code_max_length: int = 20
+    # The address may carry a port ("printer.local:7125").
+    address_has_port: bool = False
 
 
 class PlateDetectionROI(BaseModel):
@@ -212,7 +251,7 @@ class PrinterUpdate(IgnoresNullForRequiredColumns):
     ip_address: str | None = Field(
         default=None,
         max_length=253,
-        pattern=r"^(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)$",
+        pattern=r"^(\d{1,3}(\.\d{1,3}){3}|[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?(\.[a-zA-Z0-9]([a-zA-Z0-9\-]{0,61}[a-zA-Z0-9])?)*)(:\d{1,5})?$",
     )
     access_code: str | None = None
     model: str | None = None

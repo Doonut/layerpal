@@ -1,7 +1,7 @@
 """Which driver handles which printer brand.
 
 Each driver module registers a ``DriverSpec`` under a short vendor key
-(``"bambu"``, ``"flashforge"``, ``"elegoo"``...). The key is stored on the
+(``"bambu"``, ``"flashforge"``, ``"klipper"``...). The key is stored on the
 printer row (``printers.vendor``), so choosing a driver never depends on
 guessing from a model name.
 """
@@ -13,10 +13,12 @@ from dataclasses import dataclass
 from typing import Any
 
 from backend.app.services.printer_drivers.base import (
+    CameraSource,
     ConnectionSettings,
     PrinterCallbacks,
     PrinterCapabilities,
     PrinterDriver,
+    PrinterFiles,
 )
 
 DEFAULT_VENDOR = "bambu"
@@ -39,9 +41,35 @@ class DriverSpec:
     # The models the add-printer form offers for this brand, as stored in
     # ``printers.model``. Empty lets people type the model instead.
     models: tuple[str, ...] = ()
+    # ``models`` is a list of suggestions; other models may be typed in.
+    other_models: bool = False
+    # The printer's file storage, for a brand without Bambu's FTPS server.
+    # None: files go over FTPS (Bambu).
+    files: Callable[[ConnectionSettings], PrinterFiles] | None = None
+    # Where the printer's camera serves JPEG frames over HTTP. Blocking (it
+    # may ask the printer); None: Bambu's own camera protocols.
+    camera: Callable[[ConnectionSettings], CameraSource | None] | None = None
+    # Recognises this brand's printers by model, for rows and clients from
+    # before vendors existed. None: only the stored vendor key counts.
+    matches_model: Callable[[str | None], bool] | None = None
+    # What the add-printer form must ask for. A brand that reads an id from
+    # the printer itself returns it as ``serial_number`` from ``probe``, and
+    # the printer is stored under that when the form leaves it blank.
+    serial_number_required: bool = True
+    access_code_required: bool = True
+    access_code_max_length: int = 20
+    # The address may carry a port ("host:7125").
+    address_has_port: bool = False
 
 
 _drivers: dict[str, DriverSpec] = {}
+
+# Address -> vendor of every saved printer, connected or not: noted at startup,
+# on connect and when a printer is added or changed, forgotten when it is
+# deleted. Code that only has an address and a model (the file transfer and
+# camera helpers, which take Bambu's FTPS parameters) finds the printer's
+# driver through this.
+_address_vendors: dict[str, str] = {}
 
 
 def register_driver(spec: DriverSpec) -> None:
@@ -82,6 +110,73 @@ def vendor_of(printer: Any) -> str:
     return DEFAULT_VENDOR
 
 
+def vendor_for_model(model: str | None) -> str | None:
+    """The brand that claims a model, for printers saved without a vendor."""
+    _ensure_builtin_drivers()
+    for spec in _drivers.values():
+        if spec.matches_model is not None and spec.matches_model(model):
+            return spec.vendor
+    return None
+
+
+def note_printer_address(ip_address: str, vendor: str) -> None:
+    """A printer of ``vendor`` is at ``ip_address``."""
+    _address_vendors[ip_address] = vendor
+
+
+def forget_printer_address(ip_address: str) -> None:
+    _address_vendors.pop(ip_address, None)
+
+
+def driver_spec_at(ip_address: str, model: str | None = None) -> DriverSpec:
+    """The driver of the printer at an address, for callers without the printer row.
+
+    A connected printer's own vendor wins; otherwise a brand that claims the
+    model; otherwise Bambu.
+    """
+    vendor = _address_vendors.get(ip_address)
+    if not vendor or vendor == DEFAULT_VENDOR:
+        # A FlashForge row from before vendors existed is stored as Bambu.
+        vendor = vendor_for_model(model) or vendor or DEFAULT_VENDOR
+    try:
+        return get_driver_spec(vendor)
+    except KeyError:
+        return get_driver_spec(DEFAULT_VENDOR)
+
+
+def printer_files_at(
+    ip_address: str,
+    access_code: str,
+    model: str | None = None,
+    serial_number: str | None = None,
+) -> PrinterFiles | None:
+    """The file storage of the printer at an address, or None for Bambu's FTPS."""
+    spec = driver_spec_at(ip_address, model)
+    if spec.files is None:
+        return None
+    return spec.files(
+        ConnectionSettings(
+            ip_address=ip_address,
+            serial_number=serial_number or "",
+            access_code=access_code or "",
+            model=model,
+        )
+    )
+
+
+def camera_source_at(ip_address: str, access_code: str, model: str | None = None) -> CameraSource | None:
+    """The HTTP camera of the printer at an address, or None for Bambu's camera protocols.
+
+    Blocking: a driver may ask the printer where its camera is.
+    """
+    spec = driver_spec_at(ip_address, model)
+    if spec.camera is None:
+        return None
+    return spec.camera(
+        ConnectionSettings(ip_address=ip_address, serial_number="", access_code=access_code or "", model=model)
+    )
+
+
 def _ensure_builtin_drivers() -> None:
     """Register the drivers that ship with LayerPal, once.
 
@@ -90,7 +185,8 @@ def _ensure_builtin_drivers() -> None:
     """
     if DEFAULT_VENDOR in _drivers:
         return
-    from backend.app.services.printer_drivers import bambu, flashforge
+    from backend.app.services.printer_drivers import bambu, flashforge, klipper
 
     bambu.register()
     flashforge.register()
+    klipper.register()

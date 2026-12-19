@@ -4,31 +4,49 @@ See ``base`` for the contract and ``registry`` for how a printer's driver is cho
 """
 
 from backend.app.services.printer_drivers.base import (
+    CameraSource,
     ConnectionSettings,
     PrinterCallbacks,
     PrinterCapabilities,
     PrinterDriver,
+    PrinterFiles,
+    TemperatureControl,
 )
 from backend.app.services.printer_drivers.registry import (
     DEFAULT_VENDOR,
     DriverSpec,
     available_vendors,
+    camera_source_at,
+    driver_spec_at,
+    forget_printer_address,
     get_driver_spec,
     is_known_vendor,
+    note_printer_address,
+    printer_files_at,
     register_driver,
+    vendor_for_model,
     vendor_of,
 )
 
 __all__ = [
     "DEFAULT_VENDOR",
+    "CameraSource",
     "ConnectionSettings",
     "DriverSpec",
     "PrinterCallbacks",
     "PrinterCapabilities",
     "PrinterDriver",
+    "PrinterFiles",
+    "TemperatureControl",
     "available_vendors",
+    "camera_source_at",
+    "driver_spec_at",
+    "forget_printer_address",
     "get_driver_spec",
     "is_known_vendor",
+    "note_printer_address",
+    "printer_files_at",
     "register_driver",
+    "vendor_for_model",
     "vendor_of",
 ]

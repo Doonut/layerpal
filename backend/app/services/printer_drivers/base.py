@@ -20,6 +20,7 @@ from __future__ import annotations
 
 from collections.abc import Callable
 from dataclasses import dataclass, fields
+from pathlib import Path
 from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
 
 if TYPE_CHECKING:
@@ -40,11 +41,22 @@ class PrinterCapabilities:
     send_gcode: bool = False
     set_temperatures: bool = False
     chamber_light: bool = False
+    print_speed: bool = False  # set_print_speed's four speed modes
+    clear_errors: bool = False  # clear_hms_errors does something on this printer
     # Hardware the printer reports
     chamber_temperature: bool = False
     multi_material: bool = False  # AMS, CFS, IFS or another filament changer
+    # The printer reports the filament it has loaded (trays, an external
+    # spool), so the queue checks a job's filament against it. Without it the
+    # printer prints whatever is loaded and gets no tray mapping.
+    filament_status: bool = False
     # Files and camera
     file_upload: bool = False
+    file_list: bool = False  # list the files stored on the printer
+    file_download: bool = False  # copy a stored file back
+    file_delete: bool = False
+    file_browse: bool = False  # folders, not one flat list
+    file_preview: bool = False  # 3MF plate previews of stored files
     camera: bool = False
     # Diagnostics
     protocol_log: bool = False  # the printer-traffic log on the debug page
@@ -92,6 +104,63 @@ class ConnectionSettings:
     serial_number: str
     access_code: str = ""
     model: str | None = None
+
+
+@dataclass(frozen=True)
+class CameraSource:
+    """Where a printer's own camera serves pictures over plain HTTP.
+
+    For printers whose camera is not Bambu's RTSPS or chamber-image protocol.
+    ``snapshot_url`` answers one JPEG per request; ``stream_url`` is an MJPEG
+    stream (``multipart/x-mixed-replace``). Either may be missing.
+    """
+
+    stream_url: str | None = None
+    snapshot_url: str | None = None
+
+
+@runtime_checkable
+class PrinterFiles(Protocol):
+    """The file storage of a printer that has no Bambu FTPS server.
+
+    Blocking calls: run them off the event loop. Paths are as the file browser
+    and the queue use them (``/name.gcode``). Calls the printer cannot do
+    return their failure value; ``PrinterCapabilities`` says which those are.
+    """
+
+    def upload(
+        self,
+        local_path: Path,
+        remote_path: str,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> bool: ...
+
+    def list_files(self, path: str = "/") -> list[dict] | None:
+        """Entries with ``name``, ``is_directory``, ``size`` and ``mtime``; None if unreachable."""
+        ...
+
+    def delete_file(self, remote_path: str) -> bool: ...
+
+    def download_file(self, remote_path: str) -> bytes | None: ...
+
+    def storage_info(self) -> dict | None:
+        """``used_bytes`` and ``free_bytes``, either of them None when unknown."""
+        ...
+
+    def thumbnail(self, remote_path: str) -> tuple[bytes, str] | None:
+        """A stored file's preview image and its media type."""
+        ...
+
+
+@runtime_checkable
+class TemperatureControl(Protocol):
+    """A driver that sets heater targets itself (Bambu's client has its own methods)."""
+
+    state: PrinterState
+
+    def set_temperature(self, heater: str, target: int) -> bool:
+        """``heater`` is ``nozzle``, ``bed`` or ``chamber``; returns False for one it lacks."""
+        ...
 
 
 @runtime_checkable
@@ -164,3 +233,9 @@ class PrinterDriver(Protocol):
 
     @property
     def logging_enabled(self) -> bool: ...
+
+
+# A driver may also have a ``capabilities`` attribute: a ``PrinterCapabilities``
+# from what the connected printer reported (its objects list, say), or None
+# until it knows. ``PrinterManager.get_capabilities`` prefers it to the
+# model-based answer of ``DriverSpec.capabilities``.

@@ -1,0 +1,1277 @@
+"""Klipper printers through Moonraker, the API server that runs beside Klipper.
+
+Written against the Elegoo OrangeStorm Giga: Klipper v0.11 and Moonraker
+v0.7.1 (API 1.0.5) as Elegoo ships them, answering only through the nginx in
+front of Fluidd on port 80. Only long-standing endpoints are used, so a newer
+Moonraker install works too. See ``docs/klipper-moonraker.md``.
+
+Status comes over Moonraker's WebSocket (JSON-RPC: ``server.connection.identify``
+then ``printer.objects.subscribe``). While the socket is down the client polls
+``/printer/objects/query`` and keeps trying to reconnect, backing off. Actions,
+files and the camera use plain HTTP.
+
+Moonraker prints plain G-code, not Bambu's ``.gcode.3mf``: an upload of a 3MF
+takes the G-code out of it (``Metadata/plate_<n>.gcode``) and stores that.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import re
+import shutil
+import tempfile
+import threading
+import time
+import zipfile
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, field
+from pathlib import Path
+from typing import Any
+from urllib.parse import quote
+
+import httpx
+
+from backend.app.services.bambu_mqtt import HMSError, PrinterState
+from backend.app.services.printer_drivers.base import CameraSource, PrinterCapabilities
+
+logger = logging.getLogger(__name__)
+
+# Moonraker behind a web front end (Fluidd, Mainsail) answers on 80; on its
+# own it listens on 7125. An address without a port tries them in this order.
+DEFAULT_PORTS = (80, 7125)
+HTTP_TIMEOUT_SECONDS = 5.0
+# While the WebSocket is down, status comes from polling at this interval.
+POLL_INTERVAL_SECONDS = 5.0
+# Reconnect backoff for the WebSocket, doubling from the first to the last.
+RECONNECT_MIN_SECONDS = 2.0
+RECONNECT_MAX_SECONDS = 60.0
+# Moonraker sends something at least every second while connected (process
+# stats, temperatures). This long without a word means the printer is gone.
+STALE_AFTER_SECONDS = 30.0
+# Ordinary updates (temperatures move several times a second) are passed on at
+# most this often; a change of state, file or connection is passed on at once.
+STATE_PUSH_INTERVAL_SECONDS = 1.0
+# Uploads get this long plus the time at a slow floor rate for their size.
+UPLOAD_BASE_TIMEOUT_SECONDS = 60.0
+UPLOAD_FLOOR_BYTES_PER_SECOND = 100_000
+
+# Bambu's speed modes as M220 feed-rate percentages: the same percentages
+# Bambu printers use for silent, standard, sport and ludicrous.
+SPEED_MODE_TO_PERCENT = {1: 50, 2: 100, 3: 124, 4: 166}
+
+# Fallback camera paths: crowsnest and mjpg-streamer behind the web front end.
+# The Giga's camera works here while ``/server/webcams/list`` is empty.
+DEFAULT_SNAPSHOT_PATH = "/webcam/?action=snapshot"
+DEFAULT_STREAM_PATH = "/webcam/?action=stream"
+
+# Objects every Klipper printer has that the status is built from, with the
+# fields wanted (None: all). Fields are named so that values that change on
+# every tick (the toolhead's print time, say) don't flood the socket.
+BASE_OBJECTS: dict[str, list[str] | None] = {
+    "webhooks": ["state", "state_message"],
+    "print_stats": None,
+    "display_status": ["progress", "message"],
+    "virtual_sdcard": ["progress", "is_active", "file_path"],
+    "heater_bed": ["temperature", "target"],
+    "extruder": ["temperature", "target"],
+    "toolhead": ["homed_axes"],
+    "gcode_move": ["speed_factor", "gcode_position"],
+    "idle_timeout": ["state"],
+    "pause_resume": ["is_paused"],
+}
+# A light is an ``output_pin`` with one of these names.
+LIGHT_PIN_NAMES = ("caselight", "case_light", "chamber_light", "chamberlight", "light", "lights", "led", "leds", "lamp")
+# Objects subscribed when the printer has them.
+OPTIONAL_OBJECT_PREFIXES = ("filament_switch_sensor ", "filament_motion_sensor ")
+
+THREE_MF_PLATE_GCODE = re.compile(r"^Metadata/plate_(\d+)\.gcode$")
+
+
+class MoonrakerError(Exception):
+    """Moonraker could not be reached or refused a request."""
+
+
+class MoonrakerAuthError(MoonrakerError):
+    """Moonraker wants an API key, or refused the one given."""
+
+
+# --- Helpers ---------------------------------------------------------------
+
+
+def split_address(address: str) -> tuple[str, int | None]:
+    """``host``, ``host:port``, ``[v6]:port`` or a URL, as ``(host, port)``."""
+    text = (address or "").strip()
+    if "://" in text:
+        text = text.split("://", 1)[1]
+    text = text.split("/", 1)[0]
+    if text.startswith("["):
+        host, _, rest = text[1:].partition("]")
+        port = rest[1:] if rest.startswith(":") else ""
+        return host, int(port) if port.isdigit() else None
+    if text.count(":") == 1:
+        host, port = text.split(":", 1)
+        return host, int(port) if port.isdigit() else None
+    return text, None
+
+
+def _url_host(host: str) -> str:
+    return f"[{host}]" if ":" in host else host
+
+
+def _number(value: Any, default: float = 0.0) -> float:
+    try:
+        if value is None or value == "":
+            return default
+        number = float(value)
+    except (TypeError, ValueError):
+        return default
+    return number if math.isfinite(number) else default
+
+
+def _int(value: Any, default: int = 0) -> int:
+    return int(_number(value, float(default)))
+
+
+def normalize_state(print_state: Any) -> str:
+    """``print_stats.state`` as LayerPal's state."""
+    raw = str(print_state or "").strip().lower()
+    return {
+        "standby": "IDLE",
+        "printing": "RUNNING",
+        "paused": "PAUSE",
+        "complete": "FINISH",
+        "cancelled": "FAILED",
+        "error": "FAILED",
+    }.get(raw, "unknown")
+
+
+def speed_percent_to_level(percent: float) -> int:
+    """An M220 percentage as the nearest of Bambu's four speed modes."""
+    if percent <= 75:
+        return 1
+    if percent < 112:
+        return 2
+    if percent < 145:
+        return 3
+    return 4
+
+
+def remaining_minutes(
+    mapped_state: str,
+    print_duration: float,
+    progress: float,
+    estimated_time: float | None,
+) -> int:
+    """Minutes left: the slicer's estimate when the file has one, else from progress.
+
+    ``progress`` is 0 to 1. The slicer's estimate minus the time printed so far
+    is what Fluidd shows as "slicer"; without one, the time printed divided by
+    the progress is the whole job, as Fluidd's "file" estimate.
+    """
+    if mapped_state not in {"RUNNING", "PAUSE"}:
+        return 0
+    if estimated_time and estimated_time > 0:
+        left = estimated_time - print_duration
+        if left > 0:
+            return max(1, math.ceil(left / 60))
+    if 0.005 <= progress < 1 and print_duration > 0:
+        left = print_duration / progress - print_duration
+        return max(1, math.ceil(left / 60))
+    return 0
+
+
+def light_pin(objects: Iterable[str]) -> str | None:
+    """The ``output_pin`` that drives the printer's light, from its objects list."""
+    pins = [name.split(" ", 1)[1] for name in objects if name.startswith("output_pin ")]
+    for wanted in LIGHT_PIN_NAMES:
+        for pin in pins:
+            if pin.lower() == wanted:
+                return pin
+    for pin in pins:
+        if "light" in pin.lower():
+            return pin
+    return None
+
+
+def printer_id_from_system_info(system_info: dict, hostname: str | None = None) -> str | None:
+    """A stable id for a printer that reports no serial number.
+
+    The CPU serial when the board has one, else the MAC address of its first
+    network interface, else its hostname, as ``KLIPPER-...``. The Giga's CPU
+    serial is blank and ``wlan0`` is its only interface with a MAC.
+    """
+    nested = system_info.get("system_info", system_info) if isinstance(system_info, dict) else None
+    info: dict[str, Any] = nested if isinstance(nested, dict) else {}
+    cpu_info = info.get("cpu_info")
+    cpu: dict[str, Any] = cpu_info if isinstance(cpu_info, dict) else {}
+    serial = re.sub(r"[^0-9A-Za-z]", "", str(cpu.get("serial_number") or ""))
+    if serial.strip("0"):
+        return f"KLIPPER-{serial.upper()}"[:50]
+    network_info = info.get("network")
+    network: dict[str, Any] = network_info if isinstance(network_info, dict) else {}
+    for name in sorted(network):
+        iface = network[name] if isinstance(network[name], dict) else {}
+        mac = re.sub(r"[^0-9A-Fa-f]", "", str(iface.get("mac_address") or ""))
+        if len(mac) == 12 and mac.strip("0"):
+            return f"KLIPPER-{mac.upper()}"
+    host = re.sub(r"[^0-9A-Za-z-]", "", str(hostname or ""))
+    if host:
+        return f"KLIPPER-{host.upper()}"[:50]
+    return None
+
+
+def remote_gcode_name(filename: str, plate_id: int | None = None) -> str:
+    """The name a file is stored under on the printer.
+
+    G-code keeps its name. A 3MF becomes ``<name>.gcode``, or
+    ``<name>_plate<n>.gcode`` for one plate of several.
+    """
+    name = Path(str(filename or "")).name.strip() or "layerpal-print.gcode"
+    lower = name.lower()
+    if lower.endswith(".gcode.3mf"):
+        stem = name[: -len(".gcode.3mf")]
+    elif lower.endswith(".3mf"):
+        stem = name[: -len(".3mf")]
+    else:
+        return name
+    return f"{stem}.gcode" if plate_id is None else f"{stem}_plate{plate_id}.gcode"
+
+
+def subtask_name_for(filename: str | None) -> str | None:
+    """The job name LayerPal matches a running print to its queue item and archive by.
+
+    The stored name without folder and extension, and without the ``_plate<n>``
+    an upload of a multi-plate 3MF added: ``Foo_plate2.gcode`` is the job ``Foo``.
+    """
+    if not filename:
+        return None
+    stem = Path(filename).name
+    if stem.lower().endswith(".gcode"):
+        stem = stem[: -len(".gcode")]
+    return re.sub(r"_plate\d+$", "", stem) or stem
+
+
+def gcode_plates_in_3mf(path: Path) -> list[int]:
+    """The plates a 3MF carries G-code for, in order."""
+    try:
+        with zipfile.ZipFile(path) as archive:
+            plates = [int(m.group(1)) for n in archive.namelist() if (m := THREE_MF_PLATE_GCODE.match(n))]
+    except (OSError, zipfile.BadZipFile):
+        return []
+    return sorted(plates)
+
+
+def extract_plate_gcode(path: Path, plate_id: int, destination: Path) -> bool:
+    """Copy ``Metadata/plate_<plate_id>.gcode`` out of a 3MF into ``destination``."""
+    try:
+        with (
+            zipfile.ZipFile(path) as archive,
+            archive.open(f"Metadata/plate_{plate_id}.gcode") as source,
+            destination.open("wb") as target,
+        ):
+            shutil.copyfileobj(source, target, 1024 * 1024)
+    except (OSError, KeyError, zipfile.BadZipFile) as exc:
+        logger.warning("Could not take plate %s G-code out of %s: %s", plate_id, path.name, exc)
+        return False
+    return True
+
+
+def _deep_merge(target: dict, update: dict) -> None:
+    for key, value in update.items():
+        if isinstance(value, dict) and isinstance(target.get(key), dict):
+            _deep_merge(target[key], value)
+        else:
+            target[key] = value
+
+
+def _media_type(data: bytes) -> str:
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    return "application/octet-stream"
+
+
+def _gcodes_path(remote_path: str) -> str:
+    """A file browser path as a path under Moonraker's ``gcodes`` root."""
+    return str(remote_path or "").strip().lstrip("/")
+
+
+class _ProgressReader:
+    """A file wrapper that reports how much of it httpx has read."""
+
+    def __init__(self, handle: Any, total: int, callback: Callable[[int, int], None] | None) -> None:
+        self._handle = handle
+        self._total = total
+        self._callback = callback
+        self._sent = 0
+
+    def read(self, size: int = -1) -> bytes:
+        chunk = self._handle.read(size)
+        self._sent += len(chunk)
+        if self._callback:
+            self._callback(min(self._sent, self._total), self._total)
+        return chunk
+
+    def fileno(self) -> int:
+        return self._handle.fileno()
+
+    def seek(self, offset: int, whence: int = 0) -> int:
+        return self._handle.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._handle.tell()
+
+
+# --- HTTP ------------------------------------------------------------------
+
+
+class Moonraker:
+    """Moonraker's HTTP API at one address. Blocking."""
+
+    def __init__(self, address: str, api_key: str = "", timeout: float = HTTP_TIMEOUT_SECONDS) -> None:
+        self.address = address
+        self.host, self.port = split_address(address)
+        self.api_key = (api_key or "").strip()
+        self.timeout = timeout
+        self._base_url: str | None = None
+
+    @property
+    def headers(self) -> dict[str, str]:
+        return {"X-Api-Key": self.api_key} if self.api_key else {}
+
+    def candidate_ports(self) -> tuple[int, ...]:
+        return (self.port,) if self.port else DEFAULT_PORTS
+
+    def base_url(self) -> str:
+        """The URL Moonraker answers on, trying each port once until one does."""
+        if self._base_url:
+            return self._base_url
+        auth_refused = False
+        for port in self.candidate_ports():
+            url = f"http://{_url_host(self.host)}:{port}"
+            try:
+                response = httpx.get(f"{url}/server/info", headers=self.headers, timeout=self.timeout)
+            except httpx.HTTPError:
+                continue
+            if response.status_code in (401, 403):
+                auth_refused = True
+                continue
+            if response.status_code == 200 and isinstance(_json(response), dict):
+                self._base_url = url
+                return url
+        if auth_refused:
+            raise MoonrakerAuthError(f"Moonraker at {self.address} refused the request (API key needed or wrong)")
+        raise MoonrakerError(f"No Moonraker answered at {self.address} on port(s) {self.candidate_ports()}")
+
+    def forget_base_url(self) -> None:
+        self._base_url = None
+
+    def websocket_url(self) -> str:
+        return "ws" + self.base_url()[len("http") :] + "/websocket"
+
+    def request(
+        self,
+        method: str,
+        path: str,
+        *,
+        params: dict[str, Any] | None = None,
+        timeout: float | None = None,
+        **kwargs: Any,
+    ) -> Any:
+        """The ``result`` of a Moonraker call. Raises ``MoonrakerError``."""
+        url = f"{self.base_url()}{path}"
+        try:
+            response = httpx.request(
+                method, url, params=params, headers=self.headers, timeout=timeout or self.timeout, **kwargs
+            )
+        except httpx.HTTPError as exc:
+            self.forget_base_url()
+            raise MoonrakerError(f"{method} {path} failed: {exc}") from exc
+        if response.status_code in (401, 403):
+            raise MoonrakerAuthError(f"{method} {path} refused ({response.status_code})")
+        body = _json(response)
+        if response.status_code >= 400:
+            message = body.get("error", {}).get("message") if isinstance(body, dict) else None
+            raise MoonrakerError(f"{method} {path} answered {response.status_code}: {message or response.text[:200]}")
+        if isinstance(body, dict) and "result" in body:
+            return body["result"]
+        return body
+
+    def get(self, path: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
+        return self.request("GET", path, params=params, timeout=timeout)
+
+    def post(self, path: str, params: dict[str, Any] | None = None, timeout: float | None = None) -> Any:
+        return self.request("POST", path, params=params, timeout=timeout)
+
+    def query_objects(self, objects: dict[str, list[str] | None]) -> dict[str, Any]:
+        """``/printer/objects/query`` for these objects (and fields)."""
+        parts = []
+        for name, wanted in objects.items():
+            part = quote(name)
+            if wanted:
+                part += "=" + ",".join(quote(f) for f in wanted)
+            parts.append(part)
+        result = self.get("/printer/objects/query?" + "&".join(parts))
+        status = result.get("status") if isinstance(result, dict) else None
+        return status if isinstance(status, dict) else {}
+
+    def run_gcode(self, script: str) -> bool:
+        try:
+            self.post("/printer/gcode/script", params={"script": script}, timeout=30)
+        except MoonrakerError as exc:
+            logger.warning("Klipper G-code %r failed at %s: %s", script, self.address, exc)
+            return False
+        return True
+
+    def file_exists(self, name: str) -> bool:
+        try:
+            response = httpx.get(
+                f"{self.base_url()}/server/files/gcodes/{quote(name)}",
+                headers={**self.headers, "Range": "bytes=0-0"},
+                timeout=self.timeout,
+            )
+        except (httpx.HTTPError, MoonrakerError):
+            return False
+        return response.status_code in (200, 206)
+
+    def camera_source(self) -> CameraSource | None:
+        """The printer's camera: the first webcam Moonraker lists, else the usual paths."""
+        try:
+            base = self.base_url()
+        except MoonrakerError:
+            return None
+        try:
+            result = self.get("/server/webcams/list")
+            cams = result.get("webcams") if isinstance(result, dict) else None
+        except MoonrakerError:
+            cams = None
+        for cam in cams or []:
+            if not isinstance(cam, dict) or cam.get("enabled") is False:
+                continue
+            stream = _absolute_url(base, cam.get("stream_url"))
+            snapshot = _absolute_url(base, cam.get("snapshot_url"))
+            if stream or snapshot:
+                return CameraSource(stream_url=stream, snapshot_url=snapshot)
+        return CameraSource(stream_url=base + DEFAULT_STREAM_PATH, snapshot_url=base + DEFAULT_SNAPSHOT_PATH)
+
+
+def _json(response: httpx.Response) -> Any:
+    try:
+        return response.json()
+    except ValueError:
+        return None
+
+
+def _absolute_url(base: str, url: Any) -> str | None:
+    text = str(url or "").strip()
+    if not text:
+        return None
+    if text.startswith(("http://", "https://")):
+        return text
+    return base + (text if text.startswith("/") else "/" + text)
+
+
+# --- The live client ---------------------------------------------------------
+
+
+@dataclass
+class KlipperLocalClient:
+    """A Klipper printer through Moonraker, as a ``PrinterDriver``.
+
+    ``ip_address`` is a host with an optional port. ``access_code`` is a
+    Moonraker API key, or empty where the printer trusts the network (the
+    Giga does).
+    """
+
+    ip_address: str
+    serial_number: str
+    access_code: str = ""
+    model: str | None = None
+    on_state_change: Callable[[PrinterState], None] | None = None
+    on_print_start: Callable[[dict], None] | None = None
+    on_print_complete: Callable[[dict], None] | None = None
+    on_layer_change: Callable[[int], None] | None = None
+    on_print_progress: Callable[[int], None] | None = None
+    on_bed_temp_update: Callable[[float], None] | None = None
+    state: PrinterState = field(init=False)
+
+    def __post_init__(self) -> None:
+        self.state = PrinterState(connected=False, state="unknown")
+        self.logging_enabled = False
+        self.moonraker = Moonraker(self.ip_address, self.access_code)
+        self._stop_event = threading.Event()
+        self._thread: threading.Thread | None = None
+        self._lock = threading.RLock()
+        self._status: dict[str, dict[str, Any]] = {}
+        self._objects: dict[str, list[str] | None] = dict(BASE_OBJECTS)
+        self._light_pin: str | None = None
+        self._objects_known = False
+        self._klipper_version: str = ""
+        self._metadata: dict[str, Any] = {}
+        self._metadata_file: str | None = None
+        self._has_seen_state = False
+        self._last_seen = 0.0
+        self._last_push = 0.0
+        self._dirty = False
+        self._last_progress_int = -1
+        self._last_bed_temp: float | None = None
+        self._camera_checked = False
+        self._ws: Any = None
+
+    @property
+    def capabilities(self) -> PrinterCapabilities | None:
+        """What this printer can do, once its objects list has been read."""
+        if not self._objects_known:
+            return None
+        from backend.app.services.printer_drivers.klipper import capabilities
+
+        return capabilities(self.model, has_light=self._light_pin is not None)
+
+    # PrinterDriver ---------------------------------------------------------
+
+    def connect(self) -> None:
+        if self._thread and self._thread.is_alive():
+            return
+        self._stop_event.clear()
+        self._thread = threading.Thread(target=self._run, name=f"klipper-{self.serial_number}", daemon=True)
+        self._thread.start()
+
+    def disconnect(self, timeout: float = 0) -> None:
+        self._stop_event.set()
+        ws = self._ws
+        if ws is not None:
+            try:
+                ws.close()
+            except Exception:  # noqa: BLE001 - closing a socket that may already be gone
+                pass
+        if self._thread and self._thread.is_alive():
+            self._thread.join(timeout=timeout or 2.0)
+        self.state.connected = False
+
+    def check_staleness(self) -> bool:
+        if self.state.connected and self._last_seen and time.time() - self._last_seen > STALE_AFTER_SECONDS:
+            self.state.connected = False
+        return self.state.connected
+
+    def request_status_update(self) -> bool:
+        try:
+            self._poll_once()
+        except MoonrakerError as exc:
+            logger.debug("Klipper status request failed for %s: %s", self.ip_address, exc)
+            return False
+        return True
+
+    def start_print(self, *args: Any, **kwargs: Any) -> bool:
+        """Start a stored file. A 3MF name means the G-code an upload took out of it."""
+        filename = str(args[0] if args else kwargs.get("filename") or "")
+        plate_id = _int(args[1] if len(args) > 1 else kwargs.get("plate_id"), 1) or 1
+        name = self._stored_name(filename, plate_id)
+        try:
+            self.moonraker.post("/printer/print/start", params={"filename": name}, timeout=30)
+        except MoonrakerError as exc:
+            logger.warning("Klipper print start of %s failed at %s: %s", name, self.ip_address, exc)
+            return False
+        return True
+
+    def stop_print(self) -> bool:
+        return self._post_action("/printer/print/cancel")
+
+    def pause_print(self) -> bool:
+        return self._post_action("/printer/print/pause")
+
+    def resume_print(self) -> bool:
+        return self._post_action("/printer/print/resume")
+
+    def set_chamber_light(self, on: bool) -> bool:
+        if not self._light_pin:
+            self._discover_objects()
+        if not self._light_pin:
+            logger.warning("Klipper printer at %s has no light pin", self.ip_address)
+            return False
+        ok = self.moonraker.run_gcode(f"SET_PIN PIN={self._light_pin} VALUE={1 if on else 0}")
+        if ok:
+            self.state.chamber_light = on
+        return ok
+
+    def set_print_speed(self, mode: int) -> bool:
+        percent = SPEED_MODE_TO_PERCENT.get(mode)
+        if percent is None:
+            logger.warning("Invalid print speed mode for Klipper printer %s: %s", self.ip_address, mode)
+            return False
+        ok = self.moonraker.run_gcode(f"M220 S{percent}")
+        if ok:
+            self.state.speed_level = mode
+        return ok
+
+    def set_temperature(self, heater: str, target: int) -> bool:
+        """Heater targets through M104/M140, which a printer's own macros may extend.
+
+        The Giga's M140 macro sets all four bed zones.
+        """
+        if heater == "nozzle":
+            script = f"M104 S{int(target)}"
+        elif heater == "bed":
+            script = f"M140 S{int(target)}"
+        else:
+            logger.warning("Klipper printer %s has no %s heater LayerPal can set", self.ip_address, heater)
+            return False
+        return self.moonraker.run_gcode(script)
+
+    def clear_hms_errors(self) -> bool:
+        """Klipper has no error list to clear; a shut-down printer needs a firmware restart."""
+        return False
+
+    def mark_power_off(self) -> bool:
+        if not self.state.connected:
+            return False
+        self.state.connected = False
+        self.state.state = "unknown"
+        return True
+
+    def begin_upload(self) -> None:
+        """Uploads go over HTTP beside the WebSocket, so nothing goes quiet."""
+
+    def end_upload(self) -> None:
+        """See ``begin_upload``."""
+
+    def enable_logging(self, enabled: bool = True) -> None:
+        self.logging_enabled = enabled
+
+    def get_logs(self) -> list:
+        return []
+
+    def clear_logs(self) -> None:
+        return None
+
+    # Connection loop --------------------------------------------------------
+
+    def _run(self) -> None:
+        backoff = RECONNECT_MIN_SECONDS
+        while not self._stop_event.is_set():
+            try:
+                self._discover_objects()
+                self._poll_once()
+                self._check_camera()
+                self._websocket_session()
+                backoff = RECONNECT_MIN_SECONDS  # the session ran; start the backoff over
+            except MoonrakerError as exc:
+                logger.debug("Klipper printer %s unreachable: %s", self.ip_address, exc)
+            except Exception:  # noqa: BLE001 - one bad message must not end the connection thread
+                logger.exception("Klipper connection to %s failed", self.ip_address)
+            if self._stop_event.is_set():
+                break
+            # Socket down: poll until it is time to try again.
+            deadline = time.time() + backoff
+            while not self._stop_event.is_set() and time.time() < deadline:
+                try:
+                    self._poll_once()
+                except MoonrakerError:
+                    self.check_staleness()
+                    self._push(force=True)
+                except Exception:  # noqa: BLE001
+                    logger.exception("Klipper status poll of %s failed", self.ip_address)
+                self._stop_event.wait(min(POLL_INTERVAL_SECONDS, max(0.0, deadline - time.time())))
+            backoff = min(backoff * 2, RECONNECT_MAX_SECONDS)
+
+    def _discover_objects(self) -> None:
+        """What this printer has: its light, sensors and Klipper version."""
+        result = self.moonraker.get("/printer/objects/list")
+        objects = result.get("objects", []) if isinstance(result, dict) else []
+        wanted = dict(BASE_OBJECTS)
+        self._light_pin = light_pin(objects)
+        if self._light_pin:
+            wanted[f"output_pin {self._light_pin}"] = ["value"]
+        for name in objects:
+            if name.startswith(OPTIONAL_OBJECT_PREFIXES):
+                wanted[name] = ["filament_detected", "enabled"]
+        if "fan" in objects:
+            wanted["fan"] = ["speed"]
+        self._objects = {name: fields for name, fields in wanted.items() if name in objects or name == "webhooks"}
+        self._objects_known = True
+        try:
+            info = self.moonraker.get("/printer/info")
+            self._klipper_version = str(info.get("software_version") or "") if isinstance(info, dict) else ""
+        except MoonrakerError:
+            pass
+
+    def _poll_once(self) -> None:
+        status = self.moonraker.query_objects(self._objects)
+        with self._lock:
+            self._status = {name: dict(value) for name, value in status.items() if isinstance(value, dict)}
+        self._seen()
+        self._apply(force_push=True)
+
+    def _check_camera(self) -> None:
+        if self._camera_checked:
+            return
+        self._camera_checked = True
+        source = self.moonraker.camera_source()
+        url = source.snapshot_url if source else None
+        if not url:
+            self.state.ipcam = bool(source and source.stream_url)
+            return
+        try:
+            response = httpx.get(url, headers=self.moonraker.headers, timeout=HTTP_TIMEOUT_SECONDS)
+            self.state.ipcam = response.status_code == 200 and response.content.startswith(b"\xff\xd8")
+        except httpx.HTTPError:
+            self.state.ipcam = False
+
+    def _websocket_session(self) -> None:
+        from websockets.sync.client import connect as ws_connect
+
+        url = self.moonraker.websocket_url()
+        with ws_connect(
+            url,
+            additional_headers=self.moonraker.headers or None,
+            open_timeout=HTTP_TIMEOUT_SECONDS,
+            close_timeout=1,
+            max_size=None,
+        ) as ws:
+            self._ws = ws
+            try:
+                self._send(ws, "server.connection.identify", self._identity(), 1)
+                self._send(ws, "printer.objects.subscribe", {"objects": self._objects}, 2)
+                while not self._stop_event.is_set():
+                    try:
+                        raw = ws.recv(timeout=1.0)
+                    except TimeoutError:
+                        raw = None
+                    if raw is not None:
+                        self._seen()
+                        self._handle_message(ws, raw)
+                    if self._dirty and time.time() - self._last_push >= STATE_PUSH_INTERVAL_SECONDS:
+                        self._push(force=True)
+                    # Klipper restarting is not the socket going away: Moonraker
+                    # stays and says when Klipper is ready. Only silence ends it.
+                    if time.time() - self._last_seen > STALE_AFTER_SECONDS:
+                        self.check_staleness()
+                        self._push(force=True)
+                        return
+            finally:
+                self._ws = None
+
+    @staticmethod
+    def _identity() -> dict[str, str]:
+        return {
+            "client_name": "LayerPal",
+            "version": "1.0",
+            "type": "agent",
+            "url": "https://github.com/pcamp96/layerpal",
+        }
+
+    @staticmethod
+    def _send(ws: Any, method: str, params: dict, request_id: int) -> None:
+        ws.send(json.dumps({"jsonrpc": "2.0", "method": method, "params": params, "id": request_id}))
+
+    def _handle_message(self, ws: Any, raw: str | bytes) -> None:
+        try:
+            message = json.loads(raw)
+        except (TypeError, ValueError):
+            return
+        if not isinstance(message, dict):
+            return
+        method = message.get("method")
+        if method == "notify_status_update":
+            params = message.get("params") or []
+            if params and isinstance(params[0], dict):
+                with self._lock:
+                    _deep_merge(self._status, params[0])
+                self._apply()
+        elif method == "notify_klippy_ready":
+            # Klipper restarted: its subscriptions went with it.
+            self._discover_objects()
+            self._send(ws, "printer.objects.subscribe", {"objects": self._objects}, 2)
+        elif method in ("notify_klippy_disconnected", "notify_klippy_shutdown"):
+            with self._lock:
+                self._status.setdefault("webhooks", {})["state"] = (
+                    "shutdown" if method == "notify_klippy_shutdown" else "disconnected"
+                )
+            self._apply(force_push=True)
+        elif message.get("id") == 2 and isinstance(message.get("result"), dict):
+            status = message["result"].get("status")
+            if isinstance(status, dict):
+                with self._lock:
+                    self._status = {name: dict(value) for name, value in status.items() if isinstance(value, dict)}
+                self._apply(force_push=True)
+        elif message.get("id") == 2 and "error" in message:
+            logger.info("Klipper subscription at %s refused: %s", self.ip_address, message["error"])
+
+    def _seen(self) -> None:
+        self._last_seen = time.time()
+
+    # Status -----------------------------------------------------------------
+
+    def _apply(self, force_push: bool = False) -> None:
+        """Turn the merged Moonraker status into ``PrinterState`` and raise events."""
+        with self._lock:
+            status = json.loads(json.dumps(self._status))
+        webhooks = status.get("webhooks", {})
+        print_stats = status.get("print_stats", {})
+        sdcard = status.get("virtual_sdcard", {})
+        display = status.get("display_status", {})
+        klippy_state = str(webhooks.get("state") or "ready").lower()
+
+        previous_state = self.state.state
+        previous_connected = self.state.connected
+        previous_file = self.state.gcode_file
+
+        mapped = normalize_state(print_stats.get("state"))
+        connected = klippy_state not in ("startup", "disconnected")
+        if klippy_state in ("shutdown", "error"):
+            mapped = "FAILED"
+            self.state.hms_errors = [
+                HMSError(
+                    code=f"klipper_{klippy_state}",
+                    attr=0,
+                    module=0,
+                    severity=1,
+                    description=str(webhooks.get("state_message") or f"Klipper {klippy_state}").strip(),
+                )
+            ]
+        elif mapped == "FAILED" and str(print_stats.get("state")).lower() == "error":
+            self.state.hms_errors = [
+                HMSError(
+                    code="klipper_print_error",
+                    attr=0,
+                    module=0,
+                    severity=1,
+                    description=str(print_stats.get("message") or "Print error").strip(),
+                )
+            ]
+        else:
+            self.state.hms_errors = []
+
+        filename = str(print_stats.get("filename") or "") or None
+        if filename is None and mapped in {"FINISH", "FAILED"}:
+            filename = previous_file
+        if filename and filename != self._metadata_file:
+            self._load_metadata(filename)
+
+        progress = _number(display.get("progress"), 0.0) or _number(sdcard.get("progress"), 0.0)
+        if mapped == "FINISH":
+            progress = 1.0
+        print_duration = _number(print_stats.get("print_duration"), 0.0)
+        estimated = _number(self._metadata.get("estimated_time"), 0.0) or None
+
+        info = print_stats.get("info") if isinstance(print_stats.get("info"), dict) else {}
+        layer = _int(info.get("current_layer"), 0)
+        total_layers = _int(info.get("total_layer"), 0) or _int(self._metadata.get("layer_count"), 0)
+        if not layer and mapped in {"RUNNING", "PAUSE"}:
+            layer = self._layer_from_height(status)
+        if not total_layers:
+            total_layers = self._total_layers_from_metadata()
+
+        extruder = status.get("extruder", {})
+        bed = status.get("heater_bed", {})
+        nozzle_temp = _number(extruder.get("temperature"))
+        nozzle_target = _number(extruder.get("target"))
+        bed_temp = _number(bed.get("temperature"))
+        bed_target = _number(bed.get("target"))
+
+        self.state.connected = connected
+        self.state.state = mapped if connected else "unknown"
+        self.state.gcode_file = filename
+        self.state.current_print = filename
+        self.state.subtask_name = subtask_name_for(filename)
+        self.state.progress = round(progress * 100, 1)
+        self.state.remaining_time = remaining_minutes(mapped, print_duration, progress, estimated)
+        self.state.layer_num = layer
+        self.state.total_layers = total_layers
+        self.state.temperatures = {
+            "nozzle": nozzle_temp,
+            "nozzle_target": nozzle_target,
+            "nozzle_heating": nozzle_target > nozzle_temp + 1,
+            "bed": bed_temp,
+            "bed_target": bed_target,
+            "bed_heating": bed_target > bed_temp + 1,
+        }
+        speed_factor = _number(status.get("gcode_move", {}).get("speed_factor"), 1.0)
+        self.state.speed_level = speed_percent_to_level(speed_factor * 100)
+        if self._light_pin:
+            self.state.chamber_light = _number(status.get(f"output_pin {self._light_pin}", {}).get("value")) > 0
+        fan = status.get("fan")
+        if isinstance(fan, dict):
+            self.state.cooling_fan_speed = round(_number(fan.get("speed")) * 100)
+        self.state.firmware_version = self._klipper_version or None
+        self.state.sdcard = True
+        self.state.raw_data = {
+            "device_model": self.model or "Klipper",
+            "vendor": "klipper",
+            "klipper_state": klippy_state,
+            "klipper_state_message": webhooks.get("state_message"),
+            "print_stats_state": print_stats.get("state"),
+            "print_message": print_stats.get("message"),
+            "print_duration_seconds": int(print_duration),
+            "total_duration_seconds": int(_number(print_stats.get("total_duration"))),
+            "filament_used_mm": _number(print_stats.get("filament_used")),
+            "estimated_time_seconds": int(estimated or 0),
+            "filament_detected": self._filament_detected(status),
+            "homed_axes": status.get("toolhead", {}).get("homed_axes"),
+            "ams": [],
+        }
+
+        # Events, only once a first state is known: connecting mid-print is not a print start.
+        if self._has_seen_state and connected:
+            running = {"RUNNING", "PAUSE"}
+            if mapped == "RUNNING" and previous_state not in running and self.on_print_start:
+                self._last_progress_int = -1
+                self.on_print_start(self._event_payload())
+            if mapped in {"FINISH", "FAILED"} and previous_state in running and self.on_print_complete:
+                self.on_print_complete(self._event_payload(self._completion_status(print_stats)))
+        if mapped in {"RUNNING", "PAUSE"}:
+            if layer != getattr(self, "_last_layer", 0) and layer > 0 and self.on_layer_change:
+                self.on_layer_change(layer)
+            percent = int(self.state.progress)
+            if percent > self._last_progress_int and self._has_seen_state and self.on_print_progress:
+                self.on_print_progress(percent)
+            self._last_progress_int = percent
+        self._last_layer = layer
+        if self.on_bed_temp_update and bed_temp != self._last_bed_temp:
+            self._last_bed_temp = bed_temp
+            self.on_bed_temp_update(bed_temp)
+        if connected:
+            self._has_seen_state = True
+
+        changed = mapped != previous_state or connected != previous_connected or filename != previous_file
+        self._dirty = True
+        if force_push or changed or time.time() - self._last_push >= STATE_PUSH_INTERVAL_SECONDS:
+            self._push(force=True)
+
+    def _push(self, force: bool = False) -> None:
+        if not force and not self._dirty:
+            return
+        self._dirty = False
+        self._last_push = time.time()
+        if self.on_state_change:
+            self.on_state_change(self.state)
+
+    @staticmethod
+    def _completion_status(print_stats: dict) -> str:
+        raw = str(print_stats.get("state") or "").lower()
+        if raw == "complete":
+            return "completed"
+        if raw == "cancelled":
+            return "cancelled"
+        return "failed"
+
+    @staticmethod
+    def _filament_detected(status: dict) -> bool | None:
+        for name, value in status.items():
+            if name.startswith(OPTIONAL_OBJECT_PREFIXES) and isinstance(value, dict) and value.get("enabled", True):
+                if "filament_detected" in value:
+                    return bool(value["filament_detected"])
+        return None
+
+    def _layer_from_height(self, status: dict) -> int:
+        """The layer from the nozzle height, for G-code that doesn't report layers."""
+        layer_height = _number(self._metadata.get("layer_height"))
+        first = _number(self._metadata.get("first_layer_height"), layer_height)
+        position = status.get("gcode_move", {}).get("gcode_position")
+        if not layer_height or not isinstance(position, list) or len(position) < 3:
+            return 0
+        z = _number(position[2])
+        if z <= 0:
+            return 0
+        return max(1, math.ceil((z - first) / layer_height + 1 - 1e-6))
+
+    def _total_layers_from_metadata(self) -> int:
+        layer_height = _number(self._metadata.get("layer_height"))
+        first = _number(self._metadata.get("first_layer_height"), layer_height)
+        height = _number(self._metadata.get("object_height"))
+        if not layer_height or not height:
+            return 0
+        return max(1, math.ceil((height - first) / layer_height + 1 - 1e-6))
+
+    def _load_metadata(self, filename: str) -> None:
+        self._metadata_file = filename
+        try:
+            result = self.moonraker.get("/server/files/metadata", params={"filename": filename})
+        except MoonrakerError as exc:
+            logger.debug("No Moonraker metadata for %s: %s", filename, exc)
+            result = None
+        self._metadata = result if isinstance(result, dict) else {}
+
+    def _event_payload(self, status: str | None = None) -> dict[str, Any]:
+        return {
+            "filename": self.state.gcode_file,
+            "subtask_name": self.state.subtask_name,
+            "status": status,
+            "remaining_time": self.state.remaining_time * 60 if self.state.remaining_time else None,
+            "progress": self.state.progress,
+            "last_progress": self.state.progress,
+            "last_layer_num": self.state.layer_num,
+            "layer_num": self.state.layer_num,
+            "total_layers": self.state.total_layers,
+            "raw_data": self.state.raw_data,
+            "hms_errors": [
+                {
+                    "code": e.code,
+                    "attr": e.attr,
+                    "module": e.module,
+                    "severity": e.severity,
+                    "description": e.description,
+                }
+                for e in self.state.hms_errors or []
+            ],
+        }
+
+    # Actions -----------------------------------------------------------------
+
+    def _post_action(self, path: str) -> bool:
+        try:
+            self.moonraker.post(path, timeout=30)
+        except MoonrakerError as exc:
+            logger.warning("Klipper %s failed at %s: %s", path, self.ip_address, exc)
+            return False
+        return True
+
+    def _stored_name(self, filename: str, plate_id: int) -> str:
+        """Which stored file a start command means.
+
+        A 3MF was stored as its plate's G-code: ``<name>_plate<n>.gcode`` when
+        it had several plates, else ``<name>.gcode``.
+        """
+        if not filename.lower().endswith(".3mf"):
+            return _gcodes_path(filename)
+        per_plate = remote_gcode_name(filename, plate_id)
+        if self.moonraker.file_exists(per_plate):
+            return per_plate
+        return remote_gcode_name(filename)
+
+
+# --- Files, probe, camera -----------------------------------------------------
+
+
+class KlipperFiles:
+    """Moonraker's ``gcodes`` root as a ``PrinterFiles`` store."""
+
+    def __init__(self, address: str, api_key: str = "") -> None:
+        self.moonraker = Moonraker(address, api_key)
+
+    def upload(
+        self,
+        local_path: Path,
+        remote_path: str,
+        progress_callback: Callable[[int, int], None] | None = None,
+    ) -> bool:
+        """Store a file. A 3MF is stored as the G-code of its plates."""
+        path = Path(local_path)
+        if not path.exists():
+            logger.error("Klipper upload source does not exist: %s", path)
+            return False
+        if not zipfile.is_zipfile(path):
+            # Plain G-code. The queue names every upload "<name>.3mf", so the
+            # stored name comes from the remote name with that taken off.
+            return self._upload_one(path, remote_gcode_name(_gcodes_path(remote_path) or path.name), progress_callback)
+
+        plates = gcode_plates_in_3mf(path)
+        if not plates:
+            logger.error("Klipper upload: %s has no sliced G-code (Metadata/plate_<n>.gcode)", path.name)
+            return False
+        folder = str(Path(_gcodes_path(remote_path)).parent)
+        folder = "" if folder in ("", ".") else folder + "/"
+        with tempfile.TemporaryDirectory(prefix="layerpal-klipper-") as tmp:
+            for plate in plates:
+                name = remote_gcode_name(remote_path, plate if len(plates) > 1 else None)
+                gcode = Path(tmp) / f"plate_{plate}.gcode"
+                if not extract_plate_gcode(path, plate, gcode):
+                    return False
+                if not self._upload_one(gcode, folder + name, progress_callback):
+                    return False
+                gcode.unlink(missing_ok=True)
+        return True
+
+    def _upload_one(self, path: Path, remote_name: str, progress_callback: Callable[[int, int], None] | None) -> bool:
+        size = path.stat().st_size
+        folder, _, name = remote_name.rpartition("/")
+        data = {"root": "gcodes", "print": "false"}
+        if folder:
+            data["path"] = folder
+        timeout = UPLOAD_BASE_TIMEOUT_SECONDS + size / UPLOAD_FLOOR_BYTES_PER_SECOND
+        try:
+            url = f"{self.moonraker.base_url()}/server/files/upload"
+            if progress_callback:
+                progress_callback(0, size)
+            with path.open("rb") as handle:
+                # httpx reads the file through this wrapper, which reports progress.
+                files: dict[str, Any] = {
+                    "file": (name, _ProgressReader(handle, size, progress_callback), "application/octet-stream")
+                }
+                response = httpx.post(
+                    url,
+                    data=data,
+                    files=files,
+                    headers=self.moonraker.headers,
+                    timeout=httpx.Timeout(timeout, connect=HTTP_TIMEOUT_SECONDS),
+                )
+        except (OSError, httpx.HTTPError, MoonrakerError) as exc:
+            logger.warning("Klipper upload of %s to %s failed: %s", name, self.moonraker.address, exc)
+            return False
+        if response.status_code >= 300:
+            logger.warning(
+                "Klipper upload of %s to %s answered %s: %s",
+                name,
+                self.moonraker.address,
+                response.status_code,
+                response.text[:200],
+            )
+            return False
+        if progress_callback:
+            progress_callback(size, size)
+        return True
+
+    def list_files(self, path: str = "/") -> list[dict] | None:
+        folder = _gcodes_path(path)
+        try:
+            result = self.moonraker.get("/server/files/directory", params={"path": f"gcodes/{folder}".rstrip("/")})
+        except MoonrakerError as exc:
+            logger.debug("Klipper file list of %s failed: %s", self.moonraker.address, exc)
+            return None
+        if not isinstance(result, dict):
+            return None
+        entries: list[dict] = []
+        for directory in result.get("dirs") or []:
+            name = directory.get("dirname") if isinstance(directory, dict) else None
+            if name and not name.startswith("."):
+                entries.append(
+                    {"name": name, "is_directory": True, "size": 0, "mtime": _mtime(directory.get("modified"))}
+                )
+        for item in result.get("files") or []:
+            name = item.get("filename") if isinstance(item, dict) else None
+            if name and not name.startswith("."):
+                entries.append(
+                    {
+                        "name": name,
+                        "is_directory": False,
+                        "size": _int(item.get("size")),
+                        "mtime": _mtime(item.get("modified")),
+                    }
+                )
+        return entries
+
+    def delete_file(self, remote_path: str) -> bool:
+        name = _gcodes_path(remote_path)
+        if not name:
+            return False
+        try:
+            self.moonraker.request("DELETE", f"/server/files/gcodes/{quote(name)}")
+        except MoonrakerError as exc:
+            logger.info("Klipper delete of %s at %s failed: %s", name, self.moonraker.address, exc)
+            return False
+        return True
+
+    def download_file(self, remote_path: str) -> bytes | None:
+        name = _gcodes_path(remote_path)
+        try:
+            response = httpx.get(
+                f"{self.moonraker.base_url()}/server/files/gcodes/{quote(name)}",
+                headers=self.moonraker.headers,
+                timeout=httpx.Timeout(300, connect=HTTP_TIMEOUT_SECONDS),
+            )
+        except (httpx.HTTPError, MoonrakerError) as exc:
+            logger.info("Klipper download of %s at %s failed: %s", name, self.moonraker.address, exc)
+            return None
+        return response.content if response.status_code == 200 else None
+
+    def storage_info(self) -> dict | None:
+        try:
+            result = self.moonraker.get("/server/files/directory", params={"path": "gcodes", "extended": "false"})
+        except MoonrakerError:
+            return None
+        usage = result.get("disk_usage") if isinstance(result, dict) else None
+        if not isinstance(usage, dict):
+            return {"used_bytes": None, "free_bytes": None}
+        return {
+            "used_bytes": _int(usage.get("used")) if usage.get("used") is not None else None,
+            "free_bytes": _int(usage.get("free")) if usage.get("free") is not None else None,
+        }
+
+    def thumbnail(self, remote_path: str) -> tuple[bytes, str] | None:
+        """The largest thumbnail Moonraker found in the file, if the slicer put one in."""
+        name = _gcodes_path(remote_path)
+        try:
+            metadata = self.moonraker.get("/server/files/metadata", params={"filename": name})
+        except MoonrakerError:
+            return None
+        thumbs = metadata.get("thumbnails") if isinstance(metadata, dict) else None
+        if not isinstance(thumbs, list) or not thumbs:
+            return None
+        best = max(
+            (t for t in thumbs if isinstance(t, dict) and t.get("relative_path")),
+            key=lambda t: _int(t.get("width")) * _int(t.get("height")),
+            default=None,
+        )
+        if best is None:
+            return None
+        folder = str(Path(name).parent)
+        relative = best["relative_path"] if folder in ("", ".") else f"{folder}/{best['relative_path']}"
+        data = self.download_file(relative)
+        return (data, _media_type(data)) if data else None
+
+
+def _mtime(value: Any) -> int | None:
+    number = _number(value, 0.0)
+    return int(number) if number > 0 else None
+
+
+def probe_klipper(address: str, api_key: str = "") -> dict[str, Any]:
+    """Check an address for Moonraker, as the add-printer form's test does. Blocking.
+
+    Returns ``success``, ``state``, ``model`` (None: Moonraker doesn't know the
+    printer's model), ``reason`` and ``serial_number`` (an id read from the
+    printer; see ``printer_id_from_system_info``).
+    """
+    moonraker = Moonraker(address, api_key)
+    try:
+        moonraker.base_url()
+    except MoonrakerAuthError:
+        return {"success": False, "state": None, "model": None, "reason": "unauthorized"}
+    except MoonrakerError:
+        return {"success": False, "state": None, "model": None, "reason": "unreachable"}
+
+    hostname = None
+    state = None
+    try:
+        info = moonraker.get("/printer/info")
+        hostname = info.get("hostname") if isinstance(info, dict) else None
+        status = moonraker.query_objects({"print_stats": ["state"], "webhooks": ["state"]})
+        klippy = str(status.get("webhooks", {}).get("state") or "ready").lower()
+        state = (
+            "FAILED" if klippy in ("shutdown", "error") else normalize_state(status.get("print_stats", {}).get("state"))
+        )
+    except MoonrakerError as exc:
+        # Moonraker answered but Klipper isn't ready: the printer is there.
+        logger.info("Klipper at %s not ready during probe: %s", address, exc)
+    try:
+        system_info = moonraker.get("/machine/system_info")
+    except MoonrakerError:
+        system_info = {}
+    return {
+        "success": True,
+        "state": state,
+        "model": None,
+        "reason": None,
+        "serial_number": printer_id_from_system_info(system_info if isinstance(system_info, dict) else {}, hostname),
+    }
+
+
+async def probe_klipper_connection(address: str, api_key: str = "") -> dict[str, Any]:
+    return await asyncio.to_thread(probe_klipper, address, api_key)
+
+
+def klipper_camera_source(address: str, api_key: str = "") -> CameraSource | None:
+    """Where the printer's camera is. Blocking."""
+    return Moonraker(address, api_key).camera_source()
+
+
+def is_light_pin_present(address: str, api_key: str = "") -> bool:
+    """Whether a Moonraker printer has a light LayerPal can switch. Blocking."""
+    try:
+        result = Moonraker(address, api_key).get("/printer/objects/list")
+    except MoonrakerError:
+        return False
+    return light_pin(result.get("objects", []) if isinstance(result, dict) else []) is not None
