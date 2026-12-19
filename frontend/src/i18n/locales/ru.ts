@@ -4057,6 +4057,12 @@ export default {
     stopRecording: "Остановить запись",
     chamberLight: "Переключить освещение камеры принтера",
     unavailable: "Камера недоступна",
+    cameras: {
+      choose: 'Выбрать камеру',
+      printer: 'Камера принтера',
+      external: 'Внешняя камера',
+      numbered: 'Камера {{n}}',
+    },
     diagnose: {
       button: "Диагностика",
       modalTitle: "Диагностика камеры",

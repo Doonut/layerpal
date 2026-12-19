@@ -50,6 +50,9 @@ class DriverSpec:
     # Where the printer's camera serves JPEG frames over HTTP. Blocking (it
     # may ask the printer); None: Bambu's own camera protocols.
     camera: Callable[[ConnectionSettings], CameraSource | None] | None = None
+    # Every camera of a printer that can have several, the main one first.
+    # Blocking. None: the printer has at most the one ``camera`` gives.
+    cameras: Callable[[ConnectionSettings], list[CameraSource]] | None = None
     # Recognises this brand's printers by model, for rows and clients from
     # before vendors existed. None: only the stored vendor key counts.
     matches_model: Callable[[str | None], bool] | None = None

@@ -1019,6 +1019,23 @@ export interface PrinterFilamentSensor {
   detected: boolean | null;
 }
 
+// One camera a printer can be watched through (GET /printers/{id}/cameras), the
+// main one first. A Klipper printer lists each camera Moonraker has; an
+// external camera set in LayerPal is the main one when it is on.
+export interface PrinterCamera {
+  // Goes in ?camera= on the stream and snapshot URLs.
+  id: string;
+  // builtin: a Bambu printer's own; external: the one set in LayerPal;
+  // driver: one the printer serves (Klipper, FlashForge).
+  kind: 'builtin' | 'external' | 'driver';
+  // The printer's own name for it; may be blank.
+  name: string;
+  // Degrees clockwise, and the flips, to show it the right way up.
+  rotation: number;
+  flip_horizontal: boolean;
+  flip_vertical: boolean;
+}
+
 export interface MachineAction {
   id: string;
   kind: 'calibration' | 'system' | 'macro';
@@ -6347,6 +6364,9 @@ export const api = {
       `/printers/${printerId}/filament-sensor?sensor=${encodeURIComponent(sensorId)}&enabled=${enabled}`,
       { method: 'POST' }
     ),
+
+  getPrinterCameras: (printerId: number) =>
+    request<{ cameras: PrinterCamera[] }>(`/printers/${printerId}/cameras`),
 
   getMachineActions: (printerId: number) =>
     request<{ actions: MachineAction[] }>(`/printers/${printerId}/machine-actions`),

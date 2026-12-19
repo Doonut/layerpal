@@ -73,6 +73,19 @@ SPEED_MODE_TO_PERCENT = {1: 50, 2: 100, 3: 124, 4: 166}
 # The Giga's camera works here while ``/server/webcams/list`` is empty.
 DEFAULT_SNAPSHOT_PATH = "/webcam/?action=snapshot"
 DEFAULT_STREAM_PATH = "/webcam/?action=stream"
+DEFAULT_CAMERA_ID = "webcam"
+# Moonraker webcam services whose stream_url isn't an MJPEG stream.
+NON_MJPEG_WEBCAM_SERVICES = frozenset(
+    {
+        "hlsstream",
+        "jmuxer-stream",
+        "webrtc-camerastreamer",
+        "webrtc-go2rtc",
+        "webrtc-janus",
+        "webrtc-mediamtx",
+        "iframe",
+    }
+)
 
 # Objects every Klipper printer has that the status is built from, with the
 # fields wanted (None: all). Fields are named so that values that change on
@@ -505,24 +518,60 @@ class Moonraker:
         return response.status_code in (200, 206)
 
     def camera_source(self) -> CameraSource | None:
-        """The printer's camera: the first webcam Moonraker lists, else the usual paths."""
+        """The printer's main camera: the first webcam Moonraker lists, else the usual paths."""
+        cameras = self.camera_sources()
+        return cameras[0] if cameras else None
+
+    def camera_sources(self) -> list[CameraSource]:
+        """Every camera LayerPal can show, in Moonraker's order; the usual paths when it lists none.
+
+        Moonraker lists the cameras set up in moonraker.conf (``[webcam <name>]``)
+        or in Fluidd or Mainsail. LayerPal reads JPEG snapshots and MJPEG
+        streams: a camera served another way (WebRTC, HLS, a web page) is
+        shown through its snapshot URL, and left out when it has none.
+        Empty when the printer can't be reached.
+        """
         try:
             base = self.base_url()
         except MoonrakerError:
-            return None
+            return []
         try:
             result = self.get("/server/webcams/list")
             cams = result.get("webcams") if isinstance(result, dict) else None
         except MoonrakerError:
             cams = None
+        sources: list[CameraSource] = []
+        taken: set[str] = set()
         for cam in cams or []:
             if not isinstance(cam, dict) or cam.get("enabled") is False:
                 continue
-            stream = _absolute_url(base, cam.get("stream_url"))
+            service = str(cam.get("service") or "").lower()
+            stream = None if service in NON_MJPEG_WEBCAM_SERVICES else _absolute_url(base, cam.get("stream_url"))
             snapshot = _absolute_url(base, cam.get("snapshot_url"))
-            if stream or snapshot:
-                return CameraSource(stream_url=stream, snapshot_url=snapshot)
-        return CameraSource(stream_url=base + DEFAULT_STREAM_PATH, snapshot_url=base + DEFAULT_SNAPSHOT_PATH)
+            if not (stream or snapshot):
+                continue
+            name = str(cam.get("name") or "").strip()
+            sources.append(
+                CameraSource(
+                    stream_url=stream,
+                    snapshot_url=snapshot,
+                    id=_unique_camera_id(name, taken),
+                    name=name,
+                    rotation=_rotation(cam.get("rotation")),
+                    flip_horizontal=bool(cam.get("flip_horizontal")),
+                    flip_vertical=bool(cam.get("flip_vertical")),
+                )
+            )
+        if sources:
+            return sources
+        # The Giga lists none, but serves its camera here.
+        return [
+            CameraSource(
+                stream_url=base + DEFAULT_STREAM_PATH,
+                snapshot_url=base + DEFAULT_SNAPSHOT_PATH,
+                id=DEFAULT_CAMERA_ID,
+            )
+        ]
 
 
 def _json(response: httpx.Response) -> Any:
@@ -530,6 +579,25 @@ def _json(response: httpx.Response) -> Any:
         return response.json()
     except ValueError:
         return None
+
+
+def _unique_camera_id(name: str, taken: set[str]) -> str:
+    """A URL-safe id from a camera's name, distinct from the ones already taken."""
+    slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-")[:48] or "camera"
+    camera_id, n = slug, 2
+    while camera_id in taken:
+        camera_id, n = f"{slug}-{n}", n + 1
+    taken.add(camera_id)
+    return camera_id
+
+
+def _rotation(value: Any) -> int:
+    """Moonraker's rotation as 0, 90, 180 or 270 degrees."""
+    try:
+        degrees = int(value or 0) % 360
+    except (TypeError, ValueError):
+        return 0
+    return degrees if degrees in (0, 90, 180, 270) else 0
 
 
 def _absolute_url(base: str, url: Any) -> str | None:
@@ -1444,8 +1512,13 @@ async def probe_klipper_connection(address: str, api_key: str = "") -> dict[str,
 
 
 def klipper_camera_source(address: str, api_key: str = "") -> CameraSource | None:
-    """Where the printer's camera is. Blocking."""
+    """Where the printer's main camera is. Blocking."""
     return Moonraker(address, api_key).camera_source()
+
+
+def klipper_camera_sources(address: str, api_key: str = "") -> list[CameraSource]:
+    """Every camera of the printer, the main one first. Blocking."""
+    return Moonraker(address, api_key).camera_sources()
 
 
 def is_light_pin_present(address: str, api_key: str = "") -> bool:

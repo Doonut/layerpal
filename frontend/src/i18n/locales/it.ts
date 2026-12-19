@@ -4221,6 +4221,12 @@ export default {
     stopRecording: 'Ferma registrazione',
     chamberLight: 'Accendi/Spegni luce camera',
     unavailable: 'Telecamera non disponibile',
+    cameras: {
+      choose: 'Scegli la telecamera',
+      printer: 'Telecamera della stampante',
+      external: 'Telecamera esterna',
+      numbered: 'Telecamera {{n}}',
+    },
     diagnose: {
       button: 'Diagnostica',
       modalTitle: 'Diagnostica telecamera',

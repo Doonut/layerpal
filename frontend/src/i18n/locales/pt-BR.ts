@@ -4221,6 +4221,12 @@ export default {
     stopRecording: 'Parar gravação',
     chamberLight: 'Alternar luz da câmara',
     unavailable: 'Câmera indisponível',
+    cameras: {
+      choose: 'Escolher câmera',
+      printer: 'Câmera da impressora',
+      external: 'Câmera externa',
+      numbered: 'Câmera {{n}}',
+    },
     diagnose: {
       button: 'Diagnóstico',
       modalTitle: 'Diagnóstico da câmera',

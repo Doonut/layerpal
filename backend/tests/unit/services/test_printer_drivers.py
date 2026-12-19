@@ -418,6 +418,17 @@ class TestKlipperDriver:
         monkeypatch.setattr(klipper_local, "klipper_camera_source", lambda address, key: source)
         assert spec.camera(settings) is source
 
+        second = CameraSource(snapshot_url="http://192.0.2.72:80/webcam2/?action=snapshot", id="bed")
+        seen = {}
+
+        def sources(address, key):
+            seen.update(address=address, key=key)
+            return [source, second]
+
+        monkeypatch.setattr(klipper_local, "klipper_camera_sources", sources)
+        assert spec.cameras(settings) == [source, second]
+        assert seen == {"address": "192.0.2.72", "key": "key"}
+
     async def test_probe_passes_the_address_and_key(self, monkeypatch):
         from backend.app.services import klipper_local
 
@@ -447,6 +458,7 @@ class TestFlashForgeOnTheContract:
         spec = get_driver_spec("bambu")
         assert spec.files is None
         assert spec.camera is None
+        assert spec.cameras is None
 
     def test_existing_capabilities_are_unchanged(self):
         """The new flags carry what each brand could already do."""

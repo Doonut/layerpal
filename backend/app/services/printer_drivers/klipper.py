@@ -101,6 +101,10 @@ def camera(settings: ConnectionSettings) -> CameraSource | None:
     return klipper_local.klipper_camera_source(settings.ip_address, settings.access_code)
 
 
+def cameras(settings: ConnectionSettings) -> list[CameraSource]:
+    return klipper_local.klipper_camera_sources(settings.ip_address, settings.access_code)
+
+
 def matches_model(model: str | None) -> bool:
     return profile_for(model) is not None
 
@@ -115,6 +119,7 @@ SPEC = DriverSpec(
     other_models=True,
     files=files,
     camera=camera,
+    cameras=cameras,
     matches_model=matches_model,
     serial_number_required=False,
     access_code_required=False,

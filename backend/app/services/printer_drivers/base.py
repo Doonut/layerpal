@@ -117,10 +117,20 @@ class CameraSource:
     For printers whose camera is not Bambu's RTSPS or chamber-image protocol.
     ``snapshot_url`` answers one JPEG per request; ``stream_url`` is an MJPEG
     stream (``multipart/x-mixed-replace``). Either may be missing.
+
+    A printer with several cameras (Klipper's Moonraker lists them) names each:
+    ``id`` stays the same between connections and goes in URLs, ``name`` is
+    the printer's own name for it. ``rotation`` (degrees clockwise) and the
+    flips are how the printer's configuration says to show it.
     """
 
     stream_url: str | None = None
     snapshot_url: str | None = None
+    id: str = ""
+    name: str = ""
+    rotation: int = 0
+    flip_horizontal: bool = False
+    flip_vertical: bool = False
 
 
 @runtime_checkable

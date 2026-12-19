@@ -451,7 +451,7 @@ class TestCameraAPI:
         assert response.headers["content-type"] == "image/jpeg"
         assert response.content == fake_jpeg
         read_mock.assert_awaited_once_with(
-            CameraSource(stream_url=f"http://{printer.ip_address}:8080/?action=stream"), timeout=15.0
+            CameraSource(stream_url=f"http://{printer.ip_address}:8080/?action=stream", id="printer"), timeout=15.0
         )
         capture_mock.assert_not_called()
 

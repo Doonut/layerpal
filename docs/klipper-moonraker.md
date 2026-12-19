@@ -56,7 +56,7 @@ In Add Printer, choose **Klipper (Moonraker)** as the brand and enter:
 | Clearing errors | `FIRMWARE_RESTART` when Klipper has shut down |
 | Upload and print from the queue | `/server/files/upload`, then `/printer/print/start` |
 | File list, download, delete, storage | `/server/files/directory`, `/server/files/gcodes/...` |
-| Camera | The first webcam in `/server/webcams/list`, else `/webcam/?action=stream` and `?action=snapshot` (the Giga's list is empty, but its camera is there) |
+| Cameras | Every webcam in `/server/webcams/list`, else `/webcam/?action=stream` and `?action=snapshot` (the Giga's list is empty, but its camera is there). See [Cameras](#cameras) |
 | Klipper shutdown and print errors | Shown as printer errors with Klipper's message |
 
 Remaining time comes from the slicer's estimate in the file's metadata when
@@ -177,6 +177,33 @@ bed temperature (High Temp or Textured PEI Plate: 60 °C for PLA; Cool Plate:
   off from 2 seconds to a minute.
 - Uploads go over HTTP with a timeout of a minute plus the time to send the file
   at 100 kB/s, so large files on slow Wi-Fi have room.
+
+## Cameras
+
+Klipper itself has no cameras: Moonraker keeps the list, from `[webcam
+<name>]` sections in `moonraker.conf` or cameras added in Fluidd or Mainsail,
+and a streamer (crowsnest, mjpg-streamer, camera-streamer) serves them,
+usually behind nginx at `/webcam/`, `/webcam2/` and so on.
+
+LayerPal shows every enabled camera Moonraker lists, in its order, by the
+name given there. It reads MJPEG streams and JPEG snapshots: a camera served
+over WebRTC or HLS is shown through its snapshot URL, and one with neither
+(a web page) is left out. The rotation and flips set in Moonraker are
+applied. A printer that lists none, like the Giga, gets its camera at
+`/webcam/`. On the Giga, `/webcam2/` and `/webcam3/` already answer from
+nginx (502, nothing behind them), so a second camera needs a second streamer
+on the printer and, to be named, a `[webcam]` section.
+
+The first camera is the main one: snapshots, Home Assistant, the plate check,
+failure detection, timelapses and the camera wall use it, and the rotation set
+on the printer in LayerPal turns it. When the printer has more than one, the
+camera window and the camera overlay on the card have a camera picker. An
+external camera set on the printer in LayerPal is listed too, first: it is
+then the main camera, as on a Bambu printer.
+
+The API: `GET /api/v1/printers/{id}/cameras` lists them (`id`, `kind`,
+`name`, `rotation`, flips), and `?camera=<id>` on `/camera/stream` and
+`/camera/snapshot` picks one.
 
 ## Adding another Klipper printer
 

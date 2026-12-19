@@ -4221,6 +4221,12 @@ export default {
     stopRecording: '停止錄製',
     chamberLight: '切換腔室燈',
     unavailable: '攝影機無法使用',
+    cameras: {
+      choose: '選擇攝影機',
+      printer: '印表機攝影機',
+      external: '外部攝影機',
+      numbered: '攝影機 {{n}}',
+    },
     diagnose: {
       button: '診斷',
       modalTitle: '攝影機診斷',

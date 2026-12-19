@@ -505,6 +505,7 @@ const UK_COGNATES = [
 // are used untranslated by Dutch slicer users. Each entry below was
 // checked individually against the Dutch translation in #2891.
 const NL_COGNATES = [
+  'Camera {{n}}',  // the camera picker: the same word in Dutch
   'Zone {{n}}',  // Klipper bed zones and printer macros: the same word in this language
   'Later', '{{count}}d',  // #3892 drying popover: "later" is Dutch; d for dag
   'Slot {{n}}',  // #3901 mixed-filament recipe, a component missing from the plate — "Slot" is the NL term too

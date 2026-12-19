@@ -4264,6 +4264,12 @@ export default {
     stopRecording: 'Opname stoppen',
     chamberLight: 'Kamerverlichting omschakelen',
     unavailable: 'Camera niet beschikbaar',
+    cameras: {
+      choose: 'Camera kiezen',
+      printer: 'Printercamera',
+      external: 'Externe camera',
+      numbered: 'Camera {{n}}',
+    },
     diagnose: {
       button: 'Diagnose',
       modalTitle: 'Cameradiagnose',

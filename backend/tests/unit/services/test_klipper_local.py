@@ -258,10 +258,13 @@ class TestMoonraker:
 
     def test_the_camera_falls_back_to_the_usual_paths(self, moonraker):
         # The Giga lists no webcams, but serves one behind nginx.
-        assert Moonraker("192.0.2.72").camera_source() == CameraSource(
-            stream_url="http://192.0.2.72:80/webcam/?action=stream",
-            snapshot_url="http://192.0.2.72:80/webcam/?action=snapshot",
-        )
+        assert Moonraker("192.0.2.72").camera_sources() == [
+            CameraSource(
+                stream_url="http://192.0.2.72:80/webcam/?action=stream",
+                snapshot_url="http://192.0.2.72:80/webcam/?action=snapshot",
+                id="webcam",
+            )
+        ]
 
     def test_a_listed_webcam_is_used(self, moonraker):
         moonraker.routes[("GET", "/server/webcams/list")] = {
@@ -273,8 +276,51 @@ class TestMoonraker:
             }
         }
         assert Moonraker("192.0.2.72").camera_source() == CameraSource(
-            stream_url="http://192.0.2.72:80/webcam2/?action=stream", snapshot_url=None
+            stream_url="http://192.0.2.72:80/webcam2/?action=stream", snapshot_url=None, id="cam", name="cam"
         )
+
+    def test_every_listed_webcam_in_order(self, moonraker):
+        moonraker.routes[("GET", "/server/webcams/list")] = {
+            "result": {
+                "webcams": [
+                    {
+                        "name": "Nozzle Cam",
+                        "service": "mjpegstreamer-adaptive",
+                        "stream_url": "/webcam/?action=stream",
+                        "snapshot_url": "/webcam/?action=snapshot",
+                        "rotation": 180,
+                        "flip_horizontal": True,
+                    },
+                    # WebRTC: not a stream LayerPal reads, but its snapshot is.
+                    {
+                        "name": "Bed",
+                        "service": "webrtc-camerastreamer",
+                        "stream_url": "/webcam2/webrtc",
+                        "snapshot_url": "/webcam2/?action=snapshot",
+                    },
+                    # A web page with no snapshot: nothing to show.
+                    {"name": "Page", "service": "iframe", "stream_url": "http://192.0.2.9/view"},
+                    # Another camera whose name makes the same id.
+                    {"name": "nozzle-cam", "stream_url": "http://192.0.2.10:8080/stream", "rotation": 45},
+                ]
+            }
+        }
+        cameras = Moonraker("192.0.2.72").camera_sources()
+        assert [(c.id, c.name) for c in cameras] == [
+            ("nozzle-cam", "Nozzle Cam"),
+            ("bed", "Bed"),
+            ("nozzle-cam-2", "nozzle-cam"),
+        ]
+        nozzle, bed, other = cameras
+        assert (nozzle.rotation, nozzle.flip_horizontal, nozzle.flip_vertical) == (180, True, False)
+        assert bed.stream_url is None and bed.snapshot_url == "http://192.0.2.72:80/webcam2/?action=snapshot"
+        # Absolute URLs are kept; a rotation that isn't a quarter turn is dropped.
+        assert (other.stream_url, other.rotation) == ("http://192.0.2.10:8080/stream", 0)
+
+    def test_an_unreachable_printer_has_no_cameras(self, monkeypatch):
+        monkeypatch.setattr(Moonraker, "base_url", lambda self: (_ for _ in ()).throw(MoonrakerError("down")))
+        assert Moonraker("192.0.2.72").camera_sources() == []
+        assert Moonraker("192.0.2.72").camera_source() is None
 
 
 class TestProbe:
