@@ -257,6 +257,43 @@ def remote_gcode_name(filename: str, plate_id: int | None = None) -> str:
     return f"{stem}.gcode" if plate_id is None else f"{stem}_plate{plate_id}.gcode"
 
 
+# What a slicer writes into its G-code, for a Moonraker too old to read that
+# slicer (the Giga's v0.7.1 doesn't know OrcaSlicer): the header's layer count
+# and height, the config block's layer heights, the time estimate near the end.
+GCODE_HEAD_BYTES = 16 * 1024
+GCODE_TAIL_BYTES = 128 * 1024
+_GCODE_METADATA = {
+    "layer_count": re.compile(r"^; total layer number: (\d+)\s*$", re.M),
+    "object_height": re.compile(r"^; max_z_height: ([\d.]+)", re.M),
+    "layer_height": re.compile(r"^; layer_height = ([\d.]+)", re.M),
+    "first_layer_height": re.compile(r"^; (?:initial_layer_print_height|first_layer_height) = ([\d.]+)", re.M),
+    "estimated_time": re.compile(r"^; (?:estimated printing time \(normal mode\)|total estimated time) = (.+)$", re.M),
+}
+_DURATION_PART = re.compile(r"(\d+)\s*([dhms])")
+
+
+def gcode_comment_metadata(head: str, tail: str) -> dict[str, float]:
+    """Layer count, heights and time estimate from a G-code file's comments."""
+    text = head + "\n" + tail
+    found: dict[str, float] = {}
+    for key, pattern in _GCODE_METADATA.items():
+        match = pattern.search(text)
+        if not match:
+            continue
+        if key == "estimated_time":
+            seconds = sum(
+                int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[unit]
+                for n, unit in _DURATION_PART.findall(match.group(1))
+            )
+            if seconds:
+                found[key] = float(seconds)
+        else:
+            value = _number(match.group(1))
+            if value > 0:
+                found[key] = value
+    return found
+
+
 def subtask_name_for(filename: str | None) -> str | None:
     """The job name LayerPal matches a running print to its queue item and archive by.
 
@@ -523,6 +560,18 @@ class Moonraker:
             logger.warning("Klipper G-code %r failed at %s: %s", script, self.address, exc)
             return False
         return True
+
+    def file_range(self, name: str, byte_range: str) -> bytes:
+        """``bytes=0-99`` or ``bytes=-100`` of a file under ``gcodes``; empty when it can't be read."""
+        try:
+            response = httpx.get(
+                f"{self.base_url()}/server/files/gcodes/{quote(name)}",
+                headers={**self.headers, "Range": byte_range},
+                timeout=self.timeout,
+            )
+        except (httpx.HTTPError, MoonrakerError):
+            return b""
+        return response.content if response.status_code in (200, 206) else b""
 
     def modified_times(self, folder: str) -> dict[str, float]:
         """When each file in a folder under ``gcodes`` was last written, by name."""
@@ -1287,7 +1336,13 @@ class KlipperLocalClient:
         except MoonrakerError as exc:
             logger.debug("No Moonraker metadata for %s: %s", filename, exc)
             result = None
-        self._metadata = result if isinstance(result, dict) else {}
+        metadata = result if isinstance(result, dict) else {}
+        if not (metadata.get("layer_height") and metadata.get("estimated_time")):
+            head = self.moonraker.file_range(filename, f"bytes=0-{GCODE_HEAD_BYTES - 1}")
+            tail = self.moonraker.file_range(filename, f"bytes=-{GCODE_TAIL_BYTES}")
+            found = gcode_comment_metadata(head.decode("utf-8", "replace"), tail.decode("utf-8", "replace"))
+            metadata = {**found, **{k: v for k, v in metadata.items() if v not in (None, "", 0)}}
+        self._metadata = metadata
 
     def _event_payload(self, status: str | None = None) -> dict[str, Any]:
         return {
@@ -1316,8 +1371,19 @@ class KlipperLocalClient:
     # Actions -----------------------------------------------------------------
 
     def _post_action(self, path: str) -> bool:
+        """Pause, resume, cancel or restart: True once Klipper runs it.
+
+        Moonraker answers when the printer's macro is done, which can take
+        a while: the Giga's RESUME took over 30 s on a real print, reheating
+        and moving back. As with G-code run by hand, one still running after
+        ``GCODE_ACCEPT_SECONDS`` was accepted; a refusal ("Print is not
+        paused") comes back sooner and counts as failed.
+        """
         try:
-            self.moonraker.post(path, timeout=30)
+            self.moonraker.post(path, timeout=GCODE_ACCEPT_SECONDS)
+        except MoonrakerStillRunning:
+            logger.info("Klipper %s at %s is still running; carrying on", path, self.ip_address)
+            return True
         except MoonrakerError as exc:
             logger.warning("Klipper %s failed at %s: %s", path, self.ip_address, exc)
             return False
