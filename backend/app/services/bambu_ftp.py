@@ -2517,7 +2517,12 @@ async def delete_file_async(
 
     store = _driver_files(ip_address, access_code, printer_model, serial_number)
     if store is not None:
-        deleted = await _run_driver_files(lambda: store.delete_file(remote_path), timeout, "file deletion", ip_address)
+        try:
+            deleted = await _run_driver_files(
+                lambda: store.delete_file(remote_path), timeout, "file deletion", ip_address
+            )
+        except FileNotFoundError:
+            return DeleteResult.NOT_FOUND
         return DeleteResult.DELETED if deleted else DeleteResult.FAILED
 
     def _delete() -> DeleteResult:

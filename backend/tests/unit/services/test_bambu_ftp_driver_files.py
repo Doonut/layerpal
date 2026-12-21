@@ -70,6 +70,12 @@ async def test_delete(no_ftps, deleted, result):
     delete_file.assert_called_once_with("/Bracket.gcode")
 
 
+async def test_a_file_that_is_not_there(no_ftps):
+    """Not there is its own answer, so the cleanup after a print doesn't retry it."""
+    with patch.object(FlashForgeFiles, "delete_file", side_effect=FileNotFoundError("/Bracket.3mf")):
+        assert await bambu_ftp.delete_file_async(ADDRESS, "", "/Bracket.3mf") is DeleteResult.NOT_FOUND
+
+
 async def test_download_bytes(no_ftps):
     with patch.object(FlashForgeFiles, "download_file", return_value=b"G28\n"):
         assert await bambu_ftp.download_file_bytes_async(ADDRESS, "", "/Bracket.gcode") == b"G28\n"
