@@ -4277,6 +4277,12 @@ export default {
     stopRecording: '録画停止',
     chamberLight: 'チャンバーライト切替',
     unavailable: 'カメラは利用できません',
+    cameras: {
+      choose: 'カメラを選択',
+      printer: 'プリンターのカメラ',
+      external: '外部カメラ',
+      numbered: 'カメラ {{n}}',
+    },
     diagnose: {
       button: '診断',
       modalTitle: 'カメラ診断',

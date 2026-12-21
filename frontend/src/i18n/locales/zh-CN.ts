@@ -4264,6 +4264,12 @@ export default {
     stopRecording: '停止录制',
     chamberLight: '切换腔室灯',
     unavailable: '摄像头不可用',
+    cameras: {
+      choose: '选择摄像头',
+      printer: '打印机摄像头',
+      external: '外部摄像头',
+      numbered: '摄像头 {{n}}',
+    },
     diagnose: {
       button: '诊断',
       modalTitle: '摄像头诊断',

@@ -4108,6 +4108,12 @@ export default {
     stopRecording: '녹화 중지',
     chamberLight: '챔버 조명 전환',
     unavailable: '카메라 사용 불가',
+    cameras: {
+      choose: '카메라 선택',
+      printer: '프린터 카메라',
+      external: '외부 카메라',
+      numbered: '카메라 {{n}}',
+    },
     diagnose: {
       button: '진단',
       modalTitle: '카메라 진단',

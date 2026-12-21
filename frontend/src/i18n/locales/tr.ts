@@ -4280,6 +4280,12 @@ export default {
     stopRecording: 'Kaydı Durdur',
     chamberLight: 'Hazne ışığını aç/kapat',
     unavailable: 'Kamera kullanılamıyor',
+    cameras: {
+      choose: 'Kamera seç',
+      printer: 'Yazıcı kamerası',
+      external: 'Harici kamera',
+      numbered: 'Kamera {{n}}',
+    },
     diagnose: {
       button: 'Tanıla',
       modalTitle: 'Kamera tanılaması',

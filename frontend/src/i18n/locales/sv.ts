@@ -4339,6 +4339,12 @@ errors: {
     stopRecording: 'Stoppa inspelning',
     chamberLight: 'Växla kammarljus',
     unavailable: 'Kamera ej tillgänglig',
+    cameras: {
+      choose: 'Välj kamera',
+      printer: 'Skrivarens kamera',
+      external: 'Extern kamera',
+      numbered: 'Kamera {{n}}',
+    },
     diagnose: {
       button: 'Diagnostisera',
       modalTitle: 'Kameradiagnostik',
