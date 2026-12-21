@@ -576,10 +576,31 @@ class TestLiveStatus:
         ws = FakeSocket()
         status = printing(layer=None)
         status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
+        status["print_stats"]["filament_used"] = 120.0
         status["gcode_move"] = {"gcode_position": [10.0, 10.0, 3.0, 0.0]}
         client._handle_message(ws, status_update(status))
         assert client.state.layer_num == 10
         assert client.state.total_layers == 100
+
+    @pytest.mark.parametrize(
+        ("z", "filament_used", "layer"),
+        [
+            (220.2, 0.0, 0),  # heating: the Giga's head waits 220 mm up, nothing extruded
+            (0.3, 15.0, 1),  # the purge line
+            (3.3, 400.0, 11),
+            (40.1, 1500.0, 67),  # the end G-code lifts the head above the last layer
+        ],
+    )
+    def test_layers_from_height_only_while_printing_the_part(self, z, filament_used, layer):
+        client = make_client()
+        client._metadata_file = "Giga_test_cube.gcode"
+        client._metadata = {"layer_height": 0.3, "first_layer_height": 0.3, "object_height": 20.1}
+        status = printing(filename="Giga_test_cube.gcode", layer=None)
+        status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
+        status["print_stats"]["filament_used"] = filament_used
+        status["gcode_move"] = {"gcode_position": [607.5, 200.0, z, 0.0]}
+        client._handle_message(FakeSocket(), status_update(status))
+        assert (client.state.layer_num, client.state.total_layers) == (layer, 67)
 
     def test_layers_and_time_from_the_gcode_when_moonraker_cant_read_it(self, moonraker):
         """The Giga's Moonraker v0.7.1 doesn't know OrcaSlicer: its metadata has no layers or time."""
@@ -599,6 +620,7 @@ class TestLiveStatus:
         status = printing(layer=None)
         status["print_stats"]["filename"] = "Giga_test_cube.gcode"
         status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
+        status["print_stats"]["filament_used"] = 400.0
         status["gcode_move"] = {"gcode_position": [607.5, 200.0, 3.3, 0.0]}
         client._handle_message(FakeSocket(), status_update(status))
         assert (client.state.layer_num, client.state.total_layers) == (11, 67)

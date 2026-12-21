@@ -1179,6 +1179,9 @@ class KlipperLocalClient:
             layer = self._layer_from_height(status)
         if not total_layers:
             total_layers = self._total_layers_from_metadata()
+        if total_layers:
+            # The end G-code lifts the head above the last layer.
+            layer = min(layer, total_layers)
 
         temperatures = self._temperatures(status)
         bed_temp = _number(temperatures.get("bed"))
@@ -1310,7 +1313,13 @@ class KlipperLocalClient:
         return None
 
     def _layer_from_height(self, status: dict) -> int:
-        """The layer from the nozzle height, for G-code that doesn't report layers."""
+        """The layer from the nozzle height, for G-code that doesn't report layers.
+
+        0 until filament has gone through: heating, homing and probing move
+        the head to any height (the Giga's sits over 200 mm up while it heats).
+        """
+        if _number(status.get("print_stats", {}).get("filament_used")) <= 0:
+            return 0
         layer_height = _number(self._metadata.get("layer_height"))
         first = _number(self._metadata.get("first_layer_height"), layer_height)
         position = status.get("gcode_move", {}).get("gcode_position")
