@@ -1200,8 +1200,29 @@ class TestFiles:
     def test_delete(self, moonraker):
         moonraker.routes[("DELETE", "/server/files/gcodes/parts/Bracket.gcode")] = ok({"item": {}})
         assert KlipperFiles("192.0.2.72").delete_file("/parts/Bracket.gcode") is True
-        assert KlipperFiles("192.0.2.72").delete_file("/missing.gcode") is False
         assert KlipperFiles("192.0.2.72").delete_file("/") is False
+
+    @pytest.mark.parametrize("status", [400, 404])
+    def test_delete_a_file_that_is_not_there(self, moonraker, status):
+        """Moonraker 0.7 answers 400 for a missing file; the folder's listing says which it was."""
+        moonraker.routes[("DELETE", "/server/files/gcodes/Bracket.3mf")] = httpx.Response(
+            status, json={"error": {"code": status, "message": "Invalid file path: gcodes/Bracket.3mf"}}
+        )
+        with pytest.raises(FileNotFoundError):
+            KlipperFiles("192.0.2.72").delete_file("/Bracket.3mf")
+        assert moonraker.called("GET", "/server/files/directory")[0]["query"]["path"] == "gcodes"
+
+    def test_delete_refused_for_a_file_that_is_there(self, moonraker):
+        listed = fixture("server_files_directory_gcodes")["result"]["files"][0]["filename"]
+        moonraker.routes[("DELETE", f"/server/files/gcodes/{listed}")] = httpx.Response(
+            400, json={"error": {"code": 400, "message": "File is loaded, DELETE not permitted"}}
+        )
+        assert KlipperFiles("192.0.2.72").delete_file(f"/{listed}") is False
+
+    def test_delete_when_the_listing_fails_too(self, moonraker):
+        moonraker.routes[("DELETE", "/server/files/gcodes/Bracket.3mf")] = httpx.Response(400)
+        moonraker.routes[("GET", "/server/files/directory")] = httpx.Response(500)
+        assert KlipperFiles("192.0.2.72").delete_file("/Bracket.3mf") is False
 
     def test_download(self, moonraker):
         moonraker.routes[("GET", "/server/files/gcodes/*")] = httpx.Response(200, content=b"G28\n")

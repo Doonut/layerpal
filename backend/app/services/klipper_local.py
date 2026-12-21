@@ -111,7 +111,11 @@ THREE_MF_PLATE_GCODE = re.compile(r"^Metadata/plate_(\d+)\.gcode$")
 
 
 class MoonrakerError(Exception):
-    """Moonraker could not be reached or refused a request."""
+    """Moonraker could not be reached or refused a request; ``status`` is its HTTP answer, if any."""
+
+    def __init__(self, message: str, status: int | None = None) -> None:
+        super().__init__(message)
+        self.status = status
 
 
 class MoonrakerAuthError(MoonrakerError):
@@ -515,11 +519,14 @@ class Moonraker:
             self.forget_base_url()
             raise MoonrakerError(f"{method} {path} failed: {exc}") from exc
         if response.status_code in (401, 403):
-            raise MoonrakerAuthError(f"{method} {path} refused ({response.status_code})")
+            raise MoonrakerAuthError(f"{method} {path} refused ({response.status_code})", response.status_code)
         body = _json(response)
         if response.status_code >= 400:
             message = body.get("error", {}).get("message") if isinstance(body, dict) else None
-            raise MoonrakerError(f"{method} {path} answered {response.status_code}: {message or response.text[:200]}")
+            raise MoonrakerError(
+                f"{method} {path} answered {response.status_code}: {message or response.text[:200]}",
+                response.status_code,
+            )
         if isinstance(body, dict) and "result" in body:
             return body["result"]
         return body
@@ -585,6 +592,18 @@ class Moonraker:
             for item in files or []
             if isinstance(item, dict) and isinstance(item.get("filename"), str)
         }
+
+    def lacks_file(self, name: str) -> bool:
+        """True when ``name``'s folder under ``gcodes`` is listed without it, or isn't there itself."""
+        folder, _, filename = name.rpartition("/")
+        try:
+            result = self.get("/server/files/directory", params={"path": f"gcodes/{folder}".rstrip("/")})
+        except MoonrakerError as exc:
+            return exc.status in (400, 404)
+        files = result.get("files") if isinstance(result, dict) else None
+        if not isinstance(files, list):
+            return False
+        return not any(isinstance(item, dict) and item.get("filename") == filename for item in files)
 
     def camera_source(self) -> CameraSource | None:
         """The printer's main camera: the first webcam Moonraker lists, else the usual paths."""
@@ -1591,6 +1610,9 @@ class KlipperFiles:
         try:
             self.moonraker.request("DELETE", f"/server/files/gcodes/{quote(name)}")
         except MoonrakerError as exc:
+            # Moonraker answers 400 (older) or 404 for a file that isn't there.
+            if exc.status in (400, 404) and self.moonraker.lacks_file(name):
+                raise FileNotFoundError(remote_path) from exc
             logger.info("Klipper delete of %s at %s failed: %s", name, self.moonraker.address, exc)
             return False
         return True
