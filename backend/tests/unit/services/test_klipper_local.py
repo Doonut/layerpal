@@ -515,6 +515,31 @@ class TestLiveStatus:
         if end == "error":
             assert client.state.hms_errors[0].description == "Heater extruder not heating"
 
+    @pytest.mark.parametrize(
+        ("history", "status", "state"),
+        [
+            ({"result": {"jobs": [{"filename": "Bracket.gcode", "status": "cancelled"}]}}, "cancelled", "FAILED"),
+            ({"result": {"jobs": [{"filename": "Bracket.gcode", "status": "completed"}]}}, "completed", "FINISH"),
+            ({"result": {"jobs": [{"filename": "Bracket.gcode", "status": "klippy_shutdown"}]}}, "failed", "FAILED"),
+            (httpx.Response(404), "cancelled", "FAILED"),
+        ],
+    )
+    def test_a_print_that_goes_straight_back_to_standby(self, moonraker, history, status, state):
+        """The Giga's CANCEL_PRINT resets the file at once: "cancelled" never reaches the socket."""
+        moonraker.routes[("GET", "/server/history/list")] = history
+        rec = Recorder()
+        client = make_client(rec)
+        ws = FakeSocket()
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby"}}))
+        client._handle_message(ws, status_update(printing()))
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby", "filename": ""}}))
+        assert client.state.state == state
+        assert [(c["status"], c["filename"]) for c in rec.completes] == [(status, "Bracket.gcode")]
+
+        client._handle_message(ws, status_update({"print_stats": {"state": "standby"}}))
+        assert client.state.state == "IDLE"
+        assert len(rec.completes) == 1
+
     def test_connecting_mid_print_is_not_a_print_start(self):
         rec = Recorder()
         client = make_client(rec)
@@ -601,6 +626,25 @@ class TestLiveStatus:
         status["gcode_move"] = {"gcode_position": [607.5, 200.0, z, 0.0]}
         client._handle_message(FakeSocket(), status_update(status))
         assert (client.state.layer_num, client.state.total_layers) == (layer, 67)
+
+    def test_a_paused_print_keeps_its_layer_while_the_head_is_parked(self):
+        client = make_client()
+        client._metadata_file = "Giga_test_cube.gcode"
+        client._metadata = {"layer_height": 0.3, "first_layer_height": 0.3, "object_height": 20.1}
+        ws = FakeSocket()
+        status = printing(filename="Giga_test_cube.gcode", layer=None)
+        status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
+        status["print_stats"]["filament_used"] = 300.0
+        status["gcode_move"] = {"gcode_position": [607.5, 200.0, 2.1, 0.0]}
+        client._handle_message(ws, status_update(status))
+        assert client.state.layer_num == 7
+        client._handle_message(
+            ws,
+            status_update(
+                {"print_stats": {"state": "paused"}, "gcode_move": {"gcode_position": [10.0, 10.0, 210.0, 0.0]}}
+            ),
+        )
+        assert (client.state.state, client.state.layer_num) == ("PAUSE", 7)
 
     def test_layers_and_time_from_the_gcode_when_moonraker_cant_read_it(self, moonraker):
         """The Giga's Moonraker v0.7.1 doesn't know OrcaSlicer: its metadata has no layers or time."""

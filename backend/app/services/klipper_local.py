@@ -1160,6 +1160,13 @@ class KlipperLocalClient:
         else:
             self.state.hms_errors = []
 
+        if mapped == "IDLE" and previous_state in {"RUNNING", "PAUSE"} and connected and self._has_seen_state:
+            # Straight back to standby: the end state never reached the socket
+            # (the Giga's CANCEL_PRINT resets the file at once), so it comes
+            # from Moonraker's job history, and this update stands for it.
+            print_stats = {**print_stats, "state": self._last_job_state()}
+            mapped = normalize_state(print_stats["state"])
+
         filename = str(print_stats.get("filename") or "") or None
         if filename is None and mapped in {"FINISH", "FAILED"}:
             filename = previous_file
@@ -1175,8 +1182,11 @@ class KlipperLocalClient:
         info = print_stats.get("info") if isinstance(print_stats.get("info"), dict) else {}
         layer = _int(info.get("current_layer"), 0)
         total_layers = _int(info.get("total_layer"), 0) or _int(self._metadata.get("layer_count"), 0)
-        if not layer and mapped in {"RUNNING", "PAUSE"}:
+        if not layer and mapped == "RUNNING":
             layer = self._layer_from_height(status)
+        elif not layer and mapped == "PAUSE":
+            # Paused, the head is parked: the layer is the one it left.
+            layer = getattr(self, "_last_layer", 0)
         if not total_layers:
             total_layers = self._total_layers_from_metadata()
         if total_layers:
@@ -1294,6 +1304,26 @@ class KlipperLocalClient:
         self.state.printable_objects = objects
         self.state.skipped_objects = skipped
         self.state.printable_objects_bbox_all = bbox
+
+    def _last_job_state(self) -> str:
+        """How the last print ended, as a ``print_stats`` state, from Moonraker's job history.
+
+        "cancelled" when the history can't say: a print put back to standby
+        without finishing was stopped.
+        """
+        try:
+            result = self.moonraker.get("/server/history/list", params={"limit": 1, "order": "desc"})
+        except MoonrakerError as exc:
+            logger.debug("Klipper job history unavailable at %s: %s", self.ip_address, exc)
+            return "cancelled"
+        jobs = result.get("jobs") if isinstance(result, dict) else None
+        job = jobs[0] if isinstance(jobs, list) and jobs and isinstance(jobs[0], dict) else {}
+        status = str(job.get("status") or "").lower()
+        if status == "completed":
+            return "complete"
+        if status in ("error", "klippy_shutdown", "klippy_disconnect", "server_exit"):
+            return "error"
+        return "cancelled"
 
     @staticmethod
     def _completion_status(print_stats: dict) -> str:
