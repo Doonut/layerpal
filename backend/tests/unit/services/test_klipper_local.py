@@ -25,6 +25,7 @@ from backend.app.services.klipper_local import (
     Moonraker,
     MoonrakerAuthError,
     MoonrakerError,
+    copy_gcode_narrowing_bed_zones,
     gcode_plates_in_3mf,
     light_pin,
     normalize_state,
@@ -859,6 +860,80 @@ def upload_route(store: list[dict]):
         return httpx.Response(201, json={"result": {"item": {"path": name, "root": "gcodes"}, "action": "create_file"}})
 
     return handle
+
+
+def narrowed(gcode: bytes) -> tuple[bytes, int]:
+    target = io.BytesIO()
+    count = copy_gcode_narrowing_bed_zones(io.BytesIO(gcode), target)
+    return target.getvalue(), count
+
+
+# What OrcaSlicer writes for the Giga with the printable area limited to the
+# front-right zone: the start G-code heats zone 1 only, then the second layer
+# sets the bed temperature again without a zone.
+ZONE_1_START = b"M140 S0\nM140 T1 S60\nG28\nM190 T1 S60\nM109 S220\n;LAYER_CHANGE\n"
+
+
+class TestBedZones:
+    def test_the_second_layers_bed_temperature_goes_to_the_zone_the_start_heated(self):
+        out, count = narrowed(ZONE_1_START + b"M140 S60 ; set bed temperature\nG1 X1\n")
+        assert out == ZONE_1_START + b"M140 T1 S60\nG1 X1\n"
+        assert count == 1
+
+    def test_every_zone_the_start_heated_gets_it(self):
+        start = b"M140 T0 S60\nM140 T1 S60\nM140 T3 S60\nM140 T2 S60\n"
+        out, _ = narrowed(start + b"M140 S65\n")
+        assert out == start + b"M140 T0 S65\nM140 T1 S65\nM140 T3 S65\nM140 T2 S65\n"
+
+    def test_a_wait_is_narrowed_too(self):
+        out, _ = narrowed(b"M140 T1 S60\nM190 S60.5\n")
+        assert out == b"M140 T1 S60\nM190 T1 S60.5\n"
+
+    def test_turning_the_bed_off_still_turns_every_zone_off(self):
+        gcode = ZONE_1_START + b"M140 S0 ; turn off bed\n"
+        assert narrowed(gcode) == (gcode, 0)
+
+    def test_a_zone_turned_off_is_left_off(self):
+        out, _ = narrowed(b"M140 T1 S60\nM140 T2 S60\nM140 T2 S0\nM140 S55\n")
+        assert out == b"M140 T1 S60\nM140 T2 S60\nM140 T2 S0\nM140 T1 S55\n"
+
+    def test_a_file_that_names_no_zone_is_copied_unchanged(self):
+        gcode = b"M140 S60\nM190 S60\nG28\nM140 S65 ; set bed temperature\nG1 X1\n"
+        assert narrowed(gcode) == (gcode, 0)
+
+    def test_a_plain_temperature_before_any_zone_is_left_alone(self):
+        gcode = b"M140 S60\nM140 T1 S60\n"
+        assert narrowed(gcode) == (gcode, 0)
+
+    def test_windows_line_endings_are_kept(self):
+        out, _ = narrowed(b"M140 T1 S60\r\nM140 S60\r\nG1 X1\r\n")
+        assert out == b"M140 T1 S60\r\nM140 T1 S60\r\nG1 X1\r\n"
+
+    def test_a_last_line_without_a_newline(self):
+        out, _ = narrowed(b"M140 T1 S60\nM140 S60")
+        assert out == b"M140 T1 S60\nM140 T1 S60\n"
+
+    def test_other_bed_commands_are_left_alone(self):
+        gcode = b"M140 T1 S60\nM140 S60 T2\nM1400 S60\n; M140 S60\n"
+        assert narrowed(gcode) == (gcode, 0)
+
+    def test_an_uploaded_3mf_is_narrowed(self, moonraker, tmp_path):
+        uploads: list[dict] = []
+        moonraker.routes[("POST", "/server/files/upload")] = upload_route(uploads)
+        source = make_3mf(tmp_path / "cube.gcode.3mf", {1: ZONE_1_START + b"M140 S60 ; set bed temperature\n"})
+
+        assert KlipperFiles("192.0.2.72").upload(source, "/cube.3mf") is True
+        assert uploads[0]["content"] == ZONE_1_START + b"M140 T1 S60\n"
+
+    def test_uploaded_plain_gcode_is_sent_as_it_is(self, moonraker, tmp_path):
+        uploads: list[dict] = []
+        moonraker.routes[("POST", "/server/files/upload")] = upload_route(uploads)
+        gcode = ZONE_1_START + b"M140 S60 ; set bed temperature\n"
+        source = tmp_path / "cube.gcode"
+        source.write_bytes(gcode)
+
+        assert KlipperFiles("192.0.2.72").upload(source, "/cube.gcode") is True
+        assert uploads[0]["content"] == gcode
 
 
 class TestFiles:
