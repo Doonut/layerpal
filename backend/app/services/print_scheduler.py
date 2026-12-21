@@ -12843,9 +12843,9 @@ class PrintScheduler:
         # other model is a transparent pass-through. The rack fallback is
         # resolved down there too, where the live rack position is known.
         started = await call_driver(
-            printer_manager.get_driver(item.printer_id),
+            printer_manager.get_driver(printer.id),
             printer_manager.start_print,
-            item.printer_id,
+            printer.id,
             remote_filename,
             plate_id=effective_plate_id,
             ams_mapping=ams_mapping,

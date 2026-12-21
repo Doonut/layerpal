@@ -22,7 +22,7 @@ import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
+from typing import TYPE_CHECKING, Any, ParamSpec, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     from backend.app.services.bambu_mqtt import MQTTLogEntry, PrinterState
@@ -322,6 +322,7 @@ class PrinterDriver(Protocol):
 # move, say) stalls neither the event loop nor every other printer. Bambu's MQTT
 # client doesn't set it: its calls only queue a publish.
 
+_Params = ParamSpec("_Params")
 _Result = TypeVar("_Result")
 
 
@@ -330,7 +331,13 @@ def blocks(driver: object | None) -> bool:
     return driver is not None and getattr(type(driver), "blocking_io", False) is True
 
 
-async def call_driver(driver: object | None, call: Callable[..., _Result], /, *args: Any, **kwargs: Any) -> _Result:
+async def call_driver(
+    driver: object | None,
+    call: Callable[_Params, _Result],
+    /,
+    *args: _Params.args,
+    **kwargs: _Params.kwargs,
+) -> _Result:
     """``call(*args, **kwargs)`` from async code, for ``driver``'s printer.
 
     ``call`` is one of ``driver``'s methods, or a ``PrinterManager`` method that

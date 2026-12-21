@@ -508,8 +508,6 @@ async def driver_camera_sources(printer) -> tuple[str, list[CameraSource]] | Non
         spec = get_driver_spec(vendor)
     except KeyError:
         return None
-    if spec.cameras is None and spec.camera is None:
-        return None
     settings = ConnectionSettings(
         ip_address=printer.ip_address,
         serial_number=getattr(printer, "serial_number", "") or "",
@@ -518,9 +516,11 @@ async def driver_camera_sources(printer) -> tuple[str, list[CameraSource]] | Non
     )
     if spec.cameras is not None:
         sources = list(await asyncio.to_thread(spec.cameras, settings) or [])
-    else:
+    elif spec.camera is not None:
         source = await asyncio.to_thread(spec.camera, settings)
         sources = [source] if source else []
+    else:
+        return None
     return vendor, [replace(source, id=source.id or BUILTIN_CAMERA_ID) for source in sources]
 
 
