@@ -426,14 +426,16 @@ def printable_objects(status: dict[str, Any]) -> tuple[dict[int, dict[str, Any]]
     bounding box of all of them (x0, y0, x1, y1 in mm), when they have outlines.
     """
     exclude = _reading(status, "exclude_object")
-    listed = exclude.get("objects") if isinstance(exclude.get("objects"), list) else []
+    raw_objects = exclude.get("objects")
+    listed = raw_objects if isinstance(raw_objects, list) else []
     excluded = {str(name) for name in exclude.get("excluded_objects") or []}
     objects: dict[int, dict[str, Any]] = {}
     points: list[tuple[float, float]] = []
     for number, item in enumerate(listed, start=1):
         if not isinstance(item, dict) or not item.get("name"):
             continue
-        center = item.get("center") if isinstance(item.get("center"), list) else []
+        raw_center = item.get("center")
+        center = raw_center if isinstance(raw_center, list) else []
         polygon = [
             (x, y)
             for point in item.get("polygon") or []

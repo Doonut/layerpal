@@ -695,6 +695,17 @@ def _absolute_url(base: str, url: Any) -> str | None:
 
 
 @dataclass
+class KlipperPrinterState(PrinterState):
+    """``PrinterState`` with the field the skip-objects card reads that it doesn't declare.
+
+    The objects' bounding box (x0, y0, x1, y1 in mm): the printers routes read
+    it with ``getattr`` and set it on Bambu's state from the archive.
+    """
+
+    printable_objects_bbox_all: list[float] | None = None
+
+
+@dataclass
 class KlipperLocalClient:
     """A Klipper printer through Moonraker, as a ``PrinterDriver``.
 
@@ -717,9 +728,12 @@ class KlipperLocalClient:
     on_print_progress: Callable[[int], None] | None = None
     on_bed_temp_update: Callable[[float], None] | None = None
     state: PrinterState = field(init=False)
+    # The same object as ``state``, typed with the field it adds.
+    _state: KlipperPrinterState = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
-        self.state = PrinterState(connected=False, state="unknown")
+        self._state = KlipperPrinterState(connected=False, state="unknown")
+        self.state = self._state
         self.logging_enabled = False
         self.moonraker = Moonraker(self.ip_address, self.access_code)
         self._stop_event = threading.Event()
@@ -1179,7 +1193,8 @@ class KlipperLocalClient:
         print_duration = _number(print_stats.get("print_duration"), 0.0)
         estimated = _number(self._metadata.get("estimated_time"), 0.0) or None
 
-        info = print_stats.get("info") if isinstance(print_stats.get("info"), dict) else {}
+        raw_info = print_stats.get("info")
+        info = raw_info if isinstance(raw_info, dict) else {}
         layer = _int(info.get("current_layer"), 0)
         total_layers = _int(info.get("total_layer"), 0) or _int(self._metadata.get("layer_count"), 0)
         if not layer and mapped == "RUNNING":
@@ -1298,12 +1313,12 @@ class KlipperLocalClient:
             if self.state.printable_objects or self.state.skipped_objects:
                 self.state.printable_objects = {}
                 self.state.skipped_objects = []
-                self.state.printable_objects_bbox_all = None
+                self._state.printable_objects_bbox_all = None
             return
         objects, skipped, bbox = klipper_hardware.printable_objects(status)
         self.state.printable_objects = objects
         self.state.skipped_objects = skipped
-        self.state.printable_objects_bbox_all = bbox
+        self._state.printable_objects_bbox_all = bbox
 
     def _last_job_state(self) -> str:
         """How the last print ended, as a ``print_stats`` state, from Moonraker's job history.
