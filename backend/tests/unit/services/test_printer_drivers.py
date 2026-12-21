@@ -609,5 +609,6 @@ class TestCallDriver:
         from backend.app.services.flashforge_local import FlashForgeLocalClient
         from backend.app.services.printer_drivers import blocks
 
+        assert blocks(KlipperLocalClient("192.0.2.72", "x")) is True
         assert FlashForgeLocalClient.blocking_io is True
         assert blocks(MagicMock()) is False

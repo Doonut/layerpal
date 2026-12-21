@@ -300,8 +300,10 @@ class TestMoonraker:
                     },
                     # A web page with no snapshot: nothing to show.
                     {"name": "Page", "service": "iframe", "stream_url": "http://192.0.2.9/view"},
-                    # Another camera whose name makes the same id.
-                    {"name": "nozzle-cam", "stream_url": "http://192.0.2.10:8080/stream", "rotation": 45},
+                    # Another camera whose name makes the same id, on another port.
+                    {"name": "nozzle-cam", "stream_url": "http://192.0.2.72:8080/stream", "rotation": 45},
+                    # A camera on another machine: LayerPal doesn't fetch from there.
+                    {"name": "Elsewhere", "stream_url": "http://192.0.2.10:8080/stream"},
                 ]
             }
         }
@@ -314,8 +316,29 @@ class TestMoonraker:
         nozzle, bed, other = cameras
         assert (nozzle.rotation, nozzle.flip_horizontal, nozzle.flip_vertical) == (180, True, False)
         assert bed.stream_url is None and bed.snapshot_url == "http://192.0.2.72:80/webcam2/?action=snapshot"
-        # Absolute URLs are kept; a rotation that isn't a quarter turn is dropped.
-        assert (other.stream_url, other.rotation) == ("http://192.0.2.10:8080/stream", 0)
+        # A full URL on the printer is kept; a rotation that isn't a quarter turn is dropped.
+        assert (other.stream_url, other.rotation) == ("http://192.0.2.72:8080/stream", 0)
+
+    def test_the_api_key_goes_to_moonraker_only(self, moonraker):
+        seen: dict[str, dict] = {}
+
+        def snapshot(call):
+            seen[call["path"]] = dict(call.get("headers") or {})
+            return httpx.Response(200, content=b"\xff\xd8\xff")
+
+        moonraker.ports_up = (80, 8080)
+        moonraker.routes[("GET", "/snap")] = snapshot
+        moonraker.routes[("GET", "/webcam/")] = snapshot
+        for snapshot_url in ("http://192.0.2.72:8080/snap", "/webcam/?action=snapshot"):
+            moonraker.routes[("GET", "/server/webcams/list")] = {
+                "result": {"webcams": [{"name": "cam", "snapshot_url": snapshot_url}]}
+            }
+            client = make_client()
+            client.moonraker.api_key = "secret-key"
+            client._check_camera()
+            assert client.state.ipcam is True
+        assert "X-Api-Key" not in seen["/snap"]
+        assert seen["/webcam/"]["X-Api-Key"] == "secret-key"
 
     def test_an_unreachable_printer_has_no_cameras(self, monkeypatch):
         monkeypatch.setattr(Moonraker, "base_url", lambda self: (_ for _ in ()).throw(MoonrakerError("down")))
@@ -622,13 +645,36 @@ class TestActions:
         assert make_client().start_print("Bracket.3mf", 1, ams_mapping=[0], bed_levelling=True) is True
         assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "Bracket.gcode"
 
+    @staticmethod
+    def stored(moonraker, files: dict[str, float]) -> None:
+        moonraker.routes[("GET", "/server/files/directory")] = {
+            "result": {"dirs": [], "files": [{"filename": name, "modified": at} for name, at in files.items()]}
+        }
+
     def test_starting_one_plate_of_several(self, moonraker):
         moonraker.routes[("POST", "/printer/print/start")] = ok()
-        moonraker.routes[("GET", "/server/files/gcodes/*")] = lambda call: (
-            httpx.Response(206, content=b"G") if call["path"].endswith("Bracket_plate2.gcode") else httpx.Response(404)
-        )
+        self.stored(moonraker, {"Bracket_plate1.gcode": 100.0, "Bracket_plate2.gcode": 100.0})
         assert make_client().start_print("Bracket.3mf", plate_id=2) is True
         assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "Bracket_plate2.gcode"
+
+    def test_a_leftover_plate_file_loses_to_a_newer_upload(self, moonraker):
+        moonraker.routes[("POST", "/printer/print/start")] = ok()
+        self.stored(moonraker, {"Bracket_plate1.gcode": 100.0, "Bracket.gcode": 200.0})
+        assert make_client().start_print("Bracket.3mf", plate_id=1) is True
+        assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "Bracket.gcode"
+
+    def test_a_newer_plate_file_wins_over_a_leftover_single(self, moonraker):
+        moonraker.routes[("POST", "/printer/print/start")] = ok()
+        self.stored(moonraker, {"Bracket_plate1.gcode": 300.0, "Bracket.gcode": 200.0})
+        assert make_client().start_print("Bracket.3mf", plate_id=1) is True
+        assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "Bracket_plate1.gcode"
+
+    def test_a_3mf_in_a_folder_starts_from_that_folder(self, moonraker):
+        moonraker.routes[("POST", "/printer/print/start")] = ok()
+        self.stored(moonraker, {"Bracket.gcode": 100.0})
+        assert make_client().start_print("parts/Bracket.3mf") is True
+        assert moonraker.called("GET", "/server/files/directory")[0]["query"]["path"] == "gcodes/parts"
+        assert moonraker.called("POST", "/printer/print/start")[0]["query"]["filename"] == "parts/Bracket.gcode"
 
     def test_starting_a_stored_gcode_file(self, moonraker):
         moonraker.routes[("POST", "/printer/print/start")] = ok()
@@ -959,6 +1005,34 @@ class TestFiles:
             ("Bracket_plate1.gcode", "parts", b"; one\n"),
             ("Bracket_plate2.gcode", "parts", b"; two\n"),
         ]
+
+    def test_plain_gcode_into_a_folder_stays_in_it(self, moonraker, tmp_path):
+        uploads: list[dict] = []
+        moonraker.routes[("POST", "/server/files/upload")] = upload_route(uploads)
+        source = tmp_path / "job.gcode"
+        source.write_bytes(b"G28\n")
+
+        assert KlipperFiles("192.0.2.72").upload(source, "/parts/Bracket.gcode") is True
+        assert [(u["name"], u["data"].get("path")) for u in uploads] == [("Bracket.gcode", "parts")]
+
+    @pytest.mark.parametrize(
+        "path", ["../config/printer.cfg", "/parts/../../config/printer.cfg", "..", "parts\\..\\x.gcode"]
+    )
+    def test_paths_outside_the_gcodes_folder_are_refused(self, moonraker, tmp_path, path):
+        source = tmp_path / "job.gcode"
+        source.write_bytes(b"G28\n")
+        files = KlipperFiles("192.0.2.72")
+        assert files.delete_file(path) is False
+        assert files.download_file(path) is None
+        assert files.thumbnail(path) is None
+        assert files.list_files(path) is None
+        assert files.upload(source, path) is False
+        assert make_client().start_print(path) is False
+        assert moonraker.calls == []
+
+    def test_a_name_with_dots_is_not_a_parent_folder(self, moonraker):
+        moonraker.routes[("DELETE", "/server/files/gcodes/parts/v1..2.gcode")] = ok({"item": {}})
+        assert KlipperFiles("192.0.2.72").delete_file("/parts/v1..2.gcode") is True
 
     def test_plain_gcode_under_the_queues_3mf_name(self, moonraker, tmp_path):
         uploads: list[dict] = []

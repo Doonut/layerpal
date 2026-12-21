@@ -116,6 +116,54 @@ async def test_pause_and_resume_reach_the_driver(async_client: AsyncClient, giga
 
 @pytest.mark.asyncio
 @pytest.mark.integration
+@pytest.mark.parametrize(
+    ("path", "method"),
+    [
+        ("/print/pause", "pause_print"),
+        ("/print/resume", "resume_print"),
+        ("/print/stop", "stop_print"),
+        ("/print-speed?mode=3", "set_print_speed"),
+        ("/chamber-light?on=true", "set_chamber_light"),
+        ("/hms/clear", "clear_hms_errors"),
+        ("/refresh-status", "request_status_update"),
+    ],
+)
+async def test_the_giga_is_called_off_the_event_loop(async_client: AsyncClient, giga, path, method):
+    """Moonraker can take seconds to answer (PAUSE parks the head first): no other printer waits on it."""
+    import threading
+
+    from backend.app.main import _user_stopped_printers
+    from backend.app.services.klipper_local import KlipperLocalClient
+
+    printer = await giga()
+    client = KlipperLocalClient("192.0.2.72", "KLIPPER-02005E00534A", model=printer.model)
+    threads: list[threading.Thread] = []
+
+    def answer(*args, **kwargs):
+        threads.append(threading.current_thread())
+        return True
+
+    setattr(client, method, answer)
+    try:
+        with (
+            patch("backend.app.api.routes.printers.printer_manager") as mock_pm,
+            patch("backend.app.services.print_control.printer_manager") as control_pm,
+        ):
+            for manager in (mock_pm, control_pm):
+                manager.get_driver.return_value = client
+                manager.get_client.return_value = None
+                manager.get_status.return_value = client.state
+                manager.stop_print.side_effect = lambda printer_id: client.stop_print()
+                manager.request_status_update.side_effect = lambda printer_id: client.request_status_update()
+            response = await async_client.post(f"/api/v1/printers/{printer.id}{path}")
+        assert response.status_code == 200, response.text
+        assert threads and threads[0] is not threading.main_thread()
+    finally:
+        _user_stopped_printers.discard(printer.id)
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
 async def test_cancel_reaches_the_driver(async_client: AsyncClient, giga):
     from backend.app.main import _user_stopped_printers
 

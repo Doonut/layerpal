@@ -29,7 +29,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import IO, Any
-from urllib.parse import quote
+from urllib.parse import quote, urlsplit
 
 import httpx
 
@@ -361,9 +361,27 @@ def _media_type(data: bytes) -> str:
     return "application/octet-stream"
 
 
+class UnsafePathError(ValueError):
+    """A file path that could reach outside Moonraker's ``gcodes`` root."""
+
+
 def _gcodes_path(remote_path: str) -> str:
-    """A file browser path as a path under Moonraker's ``gcodes`` root."""
-    return str(remote_path or "").strip().lstrip("/")
+    """A file browser path as a path under Moonraker's ``gcodes`` root.
+
+    Raises ``UnsafePathError`` for a ``..`` segment or a backslash: httpx
+    collapses ``..`` in a URL, so ``../config/printer.cfg`` would reach
+    ``/server/files/config/printer.cfg``.
+    """
+    path = str(remote_path or "").strip().lstrip("/")
+    if "\\" in path or ".." in path.split("/"):
+        raise UnsafePathError(f"Path outside the gcodes folder: {remote_path!r}")
+    return path
+
+
+def _folder_of(path: str) -> str:
+    """``path``'s folder with a trailing slash, or "" for the root."""
+    folder, _, _ = path.rpartition("/")
+    return f"{folder}/" if folder else ""
 
 
 class _ProgressReader:
@@ -506,16 +524,18 @@ class Moonraker:
             return False
         return True
 
-    def file_exists(self, name: str) -> bool:
+    def modified_times(self, folder: str) -> dict[str, float]:
+        """When each file in a folder under ``gcodes`` was last written, by name."""
         try:
-            response = httpx.get(
-                f"{self.base_url()}/server/files/gcodes/{quote(name)}",
-                headers={**self.headers, "Range": "bytes=0-0"},
-                timeout=self.timeout,
-            )
-        except (httpx.HTTPError, MoonrakerError):
-            return False
-        return response.status_code in (200, 206)
+            result = self.get("/server/files/directory", params={"path": f"gcodes/{folder}".rstrip("/")})
+        except MoonrakerError:
+            return {}
+        files = result.get("files") if isinstance(result, dict) else None
+        return {
+            item["filename"]: _number(item.get("modified"), 0.0)
+            for item in files or []
+            if isinstance(item, dict) and isinstance(item.get("filename"), str)
+        }
 
     def camera_source(self) -> CameraSource | None:
         """The printer's main camera: the first webcam Moonraker lists, else the usual paths."""
@@ -601,10 +621,23 @@ def _rotation(value: Any) -> int:
 
 
 def _absolute_url(base: str, url: Any) -> str | None:
+    """A webcam URL Moonraker lists, made absolute on ``base``.
+
+    A full URL counts only on the printer's own host (any port): LayerPal
+    fetches these, and must not be pointed at other machines by the
+    printer's configuration.
+    """
     text = str(url or "").strip()
     if not text:
         return None
     if text.startswith(("http://", "https://")):
+        try:
+            host = (urlsplit(text).hostname or "").lower()
+        except ValueError:
+            return None
+        if host != (urlsplit(base).hostname or "").lower():
+            logger.info("Klipper webcam URL %s is not on the printer (%s); left out", text, base)
+            return None
         return text
     return base + (text if text.startswith("/") else "/" + text)
 
@@ -620,6 +653,9 @@ class KlipperLocalClient:
     Moonraker API key, or empty where the printer trusts the network (the
     Giga does).
     """
+
+    # Its calls wait on the printer's HTTP answer: async code uses printer_drivers.call_driver.
+    blocking_io = True
 
     ip_address: str
     serial_number: str
@@ -712,7 +748,11 @@ class KlipperLocalClient:
         """Start a stored file. A 3MF name means the G-code an upload took out of it."""
         filename = str(args[0] if args else kwargs.get("filename") or "")
         plate_id = _int(args[1] if len(args) > 1 else kwargs.get("plate_id"), 1) or 1
-        name = self._stored_name(filename, plate_id)
+        try:
+            name = self._stored_name(filename, plate_id)
+        except UnsafePathError as exc:
+            logger.warning("Klipper print start refused at %s: %s", self.ip_address, exc)
+            return False
         try:
             self.moonraker.post("/printer/print/start", params={"filename": name}, timeout=30)
         except MoonrakerError as exc:
@@ -934,8 +974,14 @@ class KlipperLocalClient:
         if not url:
             self.state.ipcam = bool(source and source.stream_url)
             return
+        # Moonraker's API key goes to Moonraker only, not to a camera on another port.
         try:
-            response = httpx.get(url, headers=self.moonraker.headers, timeout=HTTP_TIMEOUT_SECONDS)
+            on_moonraker = url.startswith(self.moonraker.base_url() + "/")
+        except MoonrakerError:
+            on_moonraker = False
+        headers = self.moonraker.headers if on_moonraker else {}
+        try:
+            response = httpx.get(url, headers=headers, timeout=HTTP_TIMEOUT_SECONDS)
             self.state.ipcam = response.status_code == 200 and response.content.startswith(b"\xff\xd8")
         except httpx.HTTPError:
             self.state.ipcam = False
@@ -1281,14 +1327,20 @@ class KlipperLocalClient:
         """Which stored file a start command means.
 
         A 3MF was stored as its plate's G-code: ``<name>_plate<n>.gcode`` when
-        it had several plates, else ``<name>.gcode``.
+        it had several plates, else ``<name>.gcode``. Where both are there, an
+        earlier upload of the same name left one of them, so the newer one is
+        what the last upload stored.
         """
-        if not filename.lower().endswith(".3mf"):
-            return _gcodes_path(filename)
-        per_plate = remote_gcode_name(filename, plate_id)
-        if self.moonraker.file_exists(per_plate):
-            return per_plate
-        return remote_gcode_name(filename)
+        path = _gcodes_path(filename)
+        if not path.lower().endswith(".3mf"):
+            return path
+        folder = _folder_of(path)
+        single = remote_gcode_name(path)
+        per_plate = remote_gcode_name(path, plate_id)
+        modified = self.moonraker.modified_times(folder.rstrip("/"))
+        if per_plate not in modified or modified.get(single, -1.0) > modified[per_plate]:
+            return folder + single
+        return folder + per_plate
 
 
 # --- Files, probe, camera -----------------------------------------------------
@@ -1311,17 +1363,21 @@ class KlipperFiles:
         if not path.exists():
             logger.error("Klipper upload source does not exist: %s", path)
             return False
+        try:
+            target = _gcodes_path(remote_path)
+        except UnsafePathError as exc:
+            logger.warning("Klipper upload refused: %s", exc)
+            return False
+        folder = _folder_of(target)
         if not zipfile.is_zipfile(path):
             # Plain G-code. The queue names every upload "<name>.3mf", so the
             # stored name comes from the remote name with that taken off.
-            return self._upload_one(path, remote_gcode_name(_gcodes_path(remote_path) or path.name), progress_callback)
+            return self._upload_one(path, folder + remote_gcode_name(target or path.name), progress_callback)
 
         plates = gcode_plates_in_3mf(path)
         if not plates:
             logger.error("Klipper upload: %s has no sliced G-code (Metadata/plate_<n>.gcode)", path.name)
             return False
-        folder = str(Path(_gcodes_path(remote_path)).parent)
-        folder = "" if folder in ("", ".") else folder + "/"
         with tempfile.TemporaryDirectory(prefix="layerpal-klipper-") as tmp:
             for plate in plates:
                 name = remote_gcode_name(remote_path, plate if len(plates) > 1 else None)
@@ -1373,9 +1429,12 @@ class KlipperFiles:
         return True
 
     def list_files(self, path: str = "/") -> list[dict] | None:
-        folder = _gcodes_path(path)
         try:
+            folder = _gcodes_path(path)
             result = self.moonraker.get("/server/files/directory", params={"path": f"gcodes/{folder}".rstrip("/")})
+        except UnsafePathError as exc:
+            logger.warning("Klipper file list refused: %s", exc)
+            return None
         except MoonrakerError as exc:
             logger.debug("Klipper file list of %s failed: %s", self.moonraker.address, exc)
             return None
@@ -1402,7 +1461,11 @@ class KlipperFiles:
         return entries
 
     def delete_file(self, remote_path: str) -> bool:
-        name = _gcodes_path(remote_path)
+        try:
+            name = _gcodes_path(remote_path)
+        except UnsafePathError as exc:
+            logger.warning("Klipper delete refused: %s", exc)
+            return False
         if not name:
             return False
         try:
@@ -1413,7 +1476,13 @@ class KlipperFiles:
         return True
 
     def download_file(self, remote_path: str) -> bytes | None:
-        name = _gcodes_path(remote_path)
+        try:
+            name = _gcodes_path(remote_path)
+        except UnsafePathError as exc:
+            logger.warning("Klipper download refused: %s", exc)
+            return None
+        if not name:
+            return None
         try:
             response = httpx.get(
                 f"{self.moonraker.base_url()}/server/files/gcodes/{quote(name)}",
@@ -1440,7 +1509,11 @@ class KlipperFiles:
 
     def thumbnail(self, remote_path: str) -> tuple[bytes, str] | None:
         """The largest thumbnail Moonraker found in the file, if the slicer put one in."""
-        name = _gcodes_path(remote_path)
+        try:
+            name = _gcodes_path(remote_path)
+        except UnsafePathError as exc:
+            logger.warning("Klipper thumbnail refused: %s", exc)
+            return None
         try:
             metadata = self.moonraker.get("/server/files/metadata", params={"filename": name})
         except MoonrakerError:
