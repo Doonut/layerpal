@@ -18,10 +18,11 @@ Two rules keep the layer honest:
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import Callable
 from dataclasses import dataclass, fields
 from pathlib import Path
-from typing import TYPE_CHECKING, Any, Protocol, runtime_checkable
+from typing import TYPE_CHECKING, Any, Protocol, TypeVar, runtime_checkable
 
 if TYPE_CHECKING:
     from backend.app.services.bambu_mqtt import MQTTLogEntry, PrinterState
@@ -313,6 +314,32 @@ class PrinterDriver(Protocol):
 
     @property
     def logging_enabled(self) -> bool: ...
+
+
+# A driver whose calls wait on the printer (blocking HTTP: FlashForge's API,
+# Klipper's Moonraker) sets ``blocking_io = True`` on its class. Async code calls
+# such a driver through ``call_driver``, so a slow answer (a PAUSE macro's parking
+# move, say) stalls neither the event loop nor every other printer. Bambu's MQTT
+# client doesn't set it: its calls only queue a publish.
+
+_Result = TypeVar("_Result")
+
+
+def blocks(driver: object | None) -> bool:
+    """Whether ``driver`` declares that its calls wait on the printer."""
+    return driver is not None and getattr(type(driver), "blocking_io", False) is True
+
+
+async def call_driver(driver: object | None, call: Callable[..., _Result], /, *args: Any, **kwargs: Any) -> _Result:
+    """``call(*args, **kwargs)`` from async code, for ``driver``'s printer.
+
+    ``call`` is one of ``driver``'s methods, or a ``PrinterManager`` method that
+    ends in one (``printer_manager.start_print``). It runs in a worker thread when
+    ``driver`` blocks, and directly otherwise, as before.
+    """
+    if blocks(driver):
+        return await asyncio.to_thread(call, *args, **kwargs)
+    return call(*args, **kwargs)
 
 
 # A driver may also have a ``capabilities`` attribute: a ``PrinterCapabilities``

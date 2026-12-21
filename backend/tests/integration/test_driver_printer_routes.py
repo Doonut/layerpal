@@ -5,6 +5,7 @@ calls, the optional controls (temperatures, heaters by id, G-code for homing
 and jogging) and the capabilities it reports.
 """
 
+import threading
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -139,3 +140,52 @@ class TestMotion:
         response = await request(async_client, driver, "POST", f"/api/v1/printers/{bench.id}/extruder-jog?distance=5")
         assert response.status_code == 200, response.text
         assert driver.calls == [("send_gcode", "M83\nG1 E5.00 F300\nM82")]
+
+    # A printer that says which of its heads is active.
+    HEADS = [
+        {"id": "head1", "kind": "nozzle", "temperature": 220.0, "target": 220.0, "max_temp": 300.0, "settable": True},
+        {"id": "head2", "kind": "nozzle", "temperature": 25.0, "target": 0.0, "max_temp": 300.0, "settable": True},
+    ]
+
+    @pytest.mark.parametrize(("active", "status"), [("head2", 409), ("head1", 200), ("head3", 409)])
+    async def test_the_active_head_must_be_hot(self, async_client: AsyncClient, bench, active, status):
+        """``G1 E`` moves the active head: head 1 being hot says nothing about head 2, nor a head not listed."""
+        driver = connected(
+            heaters=[dict(h) for h in self.HEADS],
+            raw_data={"homed_axes": "xyz", "active_extruder": active},
+            temperatures={"nozzle": 220.0, "nozzle_target": 220.0},
+        )
+        response = await request(async_client, driver, "POST", f"/api/v1/printers/{bench.id}/extruder-jog?distance=5")
+        assert response.status_code == status, response.text
+
+
+@pytest.mark.asyncio
+@pytest.mark.integration
+@pytest.mark.parametrize(
+    ("path", "call"),
+    [
+        ("/print/pause", "pause_print"),
+        ("/print/resume", "resume_print"),
+        ("/print/stop", "stop_print"),
+        ("/print-speed?mode=3", "set_print_speed"),
+        ("/chamber-light?on=true", "set_chamber_light"),
+        ("/hms/clear", "clear_hms_errors"),
+        ("/refresh-status", "request_status_update"),
+        ("/temperature/nozzle?target=200", "set_temperature"),
+    ],
+)
+async def test_a_driver_that_waits_on_its_printer_is_called_off_the_event_loop(
+    async_client: AsyncClient, bench, path, call
+):
+    """A slow answer (a pause that parks the head first) must not hold up every other printer."""
+    driver = connected(state="RUNNING")
+    threads: list[threading.Thread] = []
+
+    def answer(*args, **kwargs):
+        threads.append(threading.current_thread())
+        return True
+
+    setattr(driver, call, answer)
+    response = await request(async_client, driver, "POST", f"/api/v1/printers/{bench.id}{path}")
+    assert response.status_code == 200, response.text
+    assert threads and threads[0] is not threading.main_thread()

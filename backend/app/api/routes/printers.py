@@ -106,6 +106,7 @@ from backend.app.services.printer_drivers import (
     MachineActions,
     ObjectSkipping,
     PrinterCapabilities as DriverCapabilities,
+    call_driver,
     forget_printer_address,
     get_driver_spec,
     note_printer_address,
@@ -304,6 +305,24 @@ def _driver_motion(printer, what: str) -> GcodeControl | None:
     if client.state.state in ("RUNNING", "PAUSE"):
         raise HTTPException(409, "The printer is printing")
     return client
+
+
+def _extruding_head_temperature(state) -> float | None:
+    """The temperature of the head ``G1 E`` moves, or None when it isn't known.
+
+    That is the active head where the printer says which (Klipper's
+    ``toolhead.extruder``, matched in ``state.heaters``), else the nozzle.
+    """
+    active = (state.raw_data or {}).get("active_extruder")
+    if isinstance(active, str) and active:
+        heater = next(
+            (h for h in getattr(state, "heaters", None) or [] if isinstance(h, dict) and h.get("id") == active),
+            None,
+        )
+        temperature = heater.get("temperature") if heater else None
+    else:
+        temperature = (state.temperatures or {}).get("nozzle")
+    return float(temperature) if isinstance(temperature, int | float) else None
 
 
 def _require_homed(client: GcodeControl, axes: str) -> None:
@@ -514,7 +533,7 @@ async def create_printer(
         await ws_manager.refresh_printer_scopes()
 
     wled_manager.configure_printer(printer.id, printer.wled_config)
-    note_printer_address(printer.ip_address, vendor_of(printer))
+    note_printer_address(printer.id, printer.ip_address, vendor_of(printer))
 
     # Connect to the printer
     if printer.is_active:
@@ -831,7 +850,7 @@ async def update_printer(
 
     # Reconnect if connection settings changed
     if any(k in update_data for k in ["ip_address", "access_code", "is_active"]):
-        note_printer_address(printer.ip_address, vendor_of(printer))
+        note_printer_address(printer.id, printer.ip_address, vendor_of(printer))
         printer_manager.disconnect_printer(printer_id)
         if printer.is_active:
             await printer_manager.connect_printer(printer)
@@ -903,7 +922,6 @@ async def delete_printer(
         notify = await delete_provider(db, provider) or notify
 
     printer_manager.disconnect_printer(printer_id)
-    forget_printer_address(printer.ip_address)
     wled_manager.remove_printer(printer_id)
     try:
         from backend.app.services.mqtt_relay import mqtt_relay
@@ -987,6 +1005,8 @@ async def delete_printer(
 
     await db.delete(printer)
     await db.commit()
+    # Only now: a delete that fails above leaves the printer, and its address, as they were.
+    forget_printer_address(printer_id)
     await after_providers_deleted(notify=notify)
     for upload_dir in upload_dirs:
         remove_upload_dir(upload_dir)
@@ -1423,7 +1443,9 @@ async def refresh_printer_status(
     if not printer:
         raise HTTPException(404, "Printer not found")
 
-    success = printer_manager.request_status_update(printer_id)
+    success = await call_driver(
+        printer_manager.get_driver(printer_id), printer_manager.request_status_update, printer_id
+    )
     if not success:
         raise HTTPException(400, "Printer not connected")
 
@@ -4354,9 +4376,9 @@ async def stop_print(
 
     # Sends the stop and marks the printer as stopped by the user, so the
     # resulting "failed"/"aborted" status ends the print as cancelled.
-    from backend.app.services.print_control import stop_print_by_user
+    from backend.app.services.print_control import stop_print_by_user_async
 
-    if not stop_print_by_user(printer_id):
+    if not await stop_print_by_user_async(printer_id):
         raise HTTPException(500, "Failed to stop print")
 
     return {"success": True, "message": "Print stop command sent"}
@@ -4473,7 +4495,7 @@ async def pause_print(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.pause_print()
+    success = await call_driver(client, client.pause_print)
     if not success:
         raise HTTPException(500, "Failed to pause print")
 
@@ -4496,7 +4518,7 @@ async def resume_print(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.resume_print()
+    success = await call_driver(client, client.resume_print)
     if not success:
         raise HTTPException(500, "Failed to resume print")
 
@@ -4520,7 +4542,7 @@ async def set_print_speed(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_print_speed(mode)
+    success = await call_driver(client, client.set_print_speed, mode)
     if not success:
         raise HTTPException(500, "Failed to set print speed")
 
@@ -4546,12 +4568,12 @@ async def set_nozzle_temperature(
         ff_client = printer_manager.get_flashforge_client(printer_id)
         if not ff_client:
             raise HTTPException(400, "Printer not connected")
-        success = ff_client.set_temperature("nozzle", target)
+        success = await call_driver(ff_client, ff_client.set_temperature, "nozzle", target)
     elif _driver_spec_of(printer) is not None:
         driver = printer_manager.get_temperature_control(printer_id)
         if not driver:
             raise HTTPException(400, "Printer not connected")
-        success = driver.set_temperature("nozzle", target)
+        success = await call_driver(driver, driver.set_temperature, "nozzle", target)
     else:
         client = printer_manager.get_client(printer_id)
         if not client:
@@ -4580,12 +4602,12 @@ async def set_bed_temperature(
         ff_client = printer_manager.get_flashforge_client(printer_id)
         if not ff_client:
             raise HTTPException(400, "Printer not connected")
-        success = ff_client.set_temperature("bed", target)
+        success = await call_driver(ff_client, ff_client.set_temperature, "bed", target)
     elif _driver_spec_of(printer) is not None:
         driver = printer_manager.get_temperature_control(printer_id)
         if not driver:
             raise HTTPException(400, "Printer not connected")
-        success = driver.set_temperature("bed", target)
+        success = await call_driver(driver, driver.set_temperature, "bed", target)
     else:
         client = printer_manager.get_client(printer_id)
         if not client:
@@ -4628,7 +4650,7 @@ async def set_chamber_temperature(
         ff_client = printer_manager.get_flashforge_client(printer_id)
         if not ff_client:
             raise HTTPException(400, "Printer not connected")
-        success = ff_client.set_temperature("chamber", target)
+        success = await call_driver(ff_client, ff_client.set_temperature, "chamber", target)
     else:
         client = printer_manager.get_client(printer_id)
         if not client:
@@ -4837,7 +4859,7 @@ async def set_chamber_light(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_chamber_light(on)
+    success = await call_driver(client, client.set_chamber_light, on)
     if not success:
         raise HTTPException(500, "Failed to control chamber light")
     # The light is the user's now; the camera must not switch it off (#1655).
@@ -4883,7 +4905,7 @@ async def set_temperature(
         ),
     ),
     target: int = Query(..., description="Target temperature in °C. Use 0 to turn the heater off."),
-    _=RequirePermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
+    _=RequirePrinterPermissionIfAuthEnabled(Permission.PRINTERS_CONTROL),
     db: AsyncSession = Depends(get_db, scope="function"),
 ):
     """Set a heater target temperature on printers with a supported local API."""
@@ -4922,7 +4944,7 @@ async def set_temperature(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.set_temperature(heater, target)
+    success = await call_driver(client, client.set_temperature, heater, target)
     if not success:
         raise HTTPException(500, f"Failed to set {heater} temperature")
     if hasattr(client, "state") and client.state:
@@ -5072,9 +5094,10 @@ async def extruder_jog(
 ):
     """Extrude or retract filament by a relative distance.
 
-    No client-side cold-extrude guard: Bambu firmware refuses extrusion
-    below its min-extrude temperature, so a cold call is rejected at the
-    printer, not silently damaging the extruder gear.
+    Bambu printers get no check here: their firmware refuses extrusion below
+    its min-extrude temperature. A driver printer is checked first, on the
+    head ``G1 E`` moves, since its firmware may allow a cold one (the Giga's
+    ``min_extrude_temp`` is 0).
     """
     if distance == 0 or abs(distance) > 100:
         raise HTTPException(400, "Extruder movement must be non-zero and ≤ 100 mm")
@@ -5085,9 +5108,9 @@ async def extruder_jog(
         raise HTTPException(404, "Printer not found")
     driver = _driver_motion(printer, "extruder control")
     if driver is not None:
-        nozzle = (driver.state.temperatures or {}).get("nozzle")
-        if not isinstance(nozzle, int | float) or nozzle < MIN_EXTRUDE_TEMP_C:
-            raise HTTPException(409, f"Heat the nozzle to {MIN_EXTRUDE_TEMP_C}°C or more first")
+        temperature = _extruding_head_temperature(driver.state)
+        if temperature is None or temperature < MIN_EXTRUDE_TEMP_C:
+            raise HTTPException(409, f"Heat the active print head to {MIN_EXTRUDE_TEMP_C}°C or more first")
 
     if not await _send_motion(driver, printer_id, ["M83", f"G1 E{distance:.2f} F300", "M82"]):
         raise HTTPException(500, "Failed to send extruder jog command")
@@ -5154,7 +5177,7 @@ async def clear_hms_errors(
     if not client:
         raise HTTPException(400, "Printer not connected")
 
-    success = client.clear_hms_errors()
+    success = await call_driver(client, client.clear_hms_errors)
     if not success:
         raise HTTPException(500, "Failed to clear HMS errors")
 

@@ -295,6 +295,9 @@ def _hms_errors_to_dicts(errors: list[HMSError]) -> list[dict[str, Any]]:
 class FlashForgeLocalClient:
     """Small polling client for FlashForge's LAN-only HTTP API."""
 
+    # Its calls wait on the printer's HTTP answer: async code uses printer_drivers.call_driver.
+    blocking_io = True
+
     ip_address: str
     serial_number: str
     access_code: str

@@ -72,12 +72,14 @@ class DriverSpec:
 
 _drivers: dict[str, DriverSpec] = {}
 
-# Address -> vendor of every saved printer, connected or not: noted at startup,
-# on connect and when a printer is added or changed, forgotten when it is
-# deleted. Code that only has an address and a model (the file transfer and
-# camera helpers, which take Bambu's FTPS parameters) finds the printer's
-# driver through this.
-_address_vendors: dict[str, str] = {}
+# Printer id -> (address, vendor) of every saved printer, connected or not:
+# noted at startup, on connect and when a printer is added or changed,
+# forgotten once its delete is committed. Code that only has an address and a
+# model (the file transfer and camera helpers, which take Bambu's FTPS
+# parameters) finds the printer's driver through this. Keyed by printer, so a
+# changed address replaces the old one, and deleting one of two printers at
+# the same address leaves the other's.
+_printer_addresses: dict[int, tuple[str, str]] = {}
 
 
 def register_driver(spec: DriverSpec) -> None:
@@ -149,13 +151,26 @@ def slicer_for_printer_profile(profile_json: str | None) -> str | None:
     return get_driver_spec(vendor).slicer
 
 
-def note_printer_address(ip_address: str, vendor: str) -> None:
-    """A printer of ``vendor`` is at ``ip_address``."""
-    _address_vendors[ip_address] = vendor
+def note_printer_address(printer_id: int, ip_address: str, vendor: str) -> None:
+    """Printer ``printer_id``, of ``vendor``, is at ``ip_address`` (and no longer where it was)."""
+    _printer_addresses[printer_id] = (ip_address, vendor)
 
 
-def forget_printer_address(ip_address: str) -> None:
-    _address_vendors.pop(ip_address, None)
+def forget_printer_address(printer_id: int) -> None:
+    """Printer ``printer_id`` was deleted."""
+    _printer_addresses.pop(printer_id, None)
+
+
+def _vendor_at(ip_address: str, model: str | None) -> str | None:
+    """The brand of the saved printer at an address, or None when there is none."""
+    vendors = {vendor for address, vendor in list(_printer_addresses.values()) if address == ip_address}
+    if len(vendors) <= 1:
+        return next(iter(vendors), None)
+    # Printers of different brands saved at one address: the one the model is.
+    claimed = vendor_for_model(model)
+    if claimed in vendors:
+        return claimed
+    return min(vendors, key=lambda vendor: (vendor == DEFAULT_VENDOR, vendor))
 
 
 def driver_spec_at(ip_address: str, model: str | None = None) -> DriverSpec:
@@ -164,7 +179,7 @@ def driver_spec_at(ip_address: str, model: str | None = None) -> DriverSpec:
     A connected printer's own vendor wins; otherwise a brand that claims the
     model; otherwise Bambu.
     """
-    vendor = _address_vendors.get(ip_address)
+    vendor = _vendor_at(ip_address, model)
     if not vendor or vendor == DEFAULT_VENDOR:
         # A FlashForge row from before vendors existed is stored as Bambu.
         vendor = vendor_for_model(model) or vendor or DEFAULT_VENDOR

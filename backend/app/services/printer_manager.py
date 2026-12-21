@@ -1004,7 +1004,7 @@ class PrinterManager:
         client.connect()
         self._clients[printer_id] = client
         self._vendors[printer_id] = vendor
-        note_printer_address(printer.ip_address, vendor)
+        note_printer_address(printer_id, printer.ip_address, vendor)
         self._models[printer_id] = printer.model  # Cache model for feature detection
         self._printer_info[printer_id] = PrinterInfo(printer.name, printer.serial_number)
 
@@ -2107,8 +2107,10 @@ async def init_printer_connections(db: AsyncSession):
     """
     # Every printer's brand by address, connected or not: the file and camera
     # helpers find a printer's driver by its address (``driver_spec_at``).
-    for ip_address, vendor in (await db.execute(select(Printer.ip_address, Printer.vendor))).all():
-        note_printer_address(ip_address, vendor or DEFAULT_VENDOR)
+    for printer_id, ip_address, vendor in (
+        await db.execute(select(Printer.id, Printer.ip_address, Printer.vendor))
+    ).all():
+        note_printer_address(printer_id, ip_address, vendor or DEFAULT_VENDOR)
 
     result = await db.execute(select(Printer).where(Printer.is_active.is_(True)))
     printers = result.scalars().all()

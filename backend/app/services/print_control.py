@@ -11,6 +11,7 @@ cancel sequence's own error is reported as a fault such as a layer shift.
 
 import logging
 
+from backend.app.services.printer_drivers import call_driver
 from backend.app.services.printer_manager import printer_manager
 
 logger = logging.getLogger(__name__)
@@ -44,6 +45,17 @@ def stop_print_by_user(printer_id: int, *, mark_when_unsent: bool = False) -> bo
     if mark_when_unsent or (sent and not _known_idle(printer_id)):
         mark_stopped_by_user(printer_id)
     return sent
+
+
+async def stop_print_by_user_async(printer_id: int, *, mark_when_unsent: bool = False) -> bool:
+    """``stop_print_by_user`` for async code.
+
+    A driver that waits on its printer (Klipper's cancel runs the CANCEL_PRINT
+    macro) is called in a worker thread, so the stop stalls no other printer.
+    """
+    return await call_driver(
+        printer_manager.get_driver(printer_id), stop_print_by_user, printer_id, mark_when_unsent=mark_when_unsent
+    )
 
 
 def _known_idle(printer_id: int) -> bool:

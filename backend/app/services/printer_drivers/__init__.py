@@ -17,6 +17,8 @@ from backend.app.services.printer_drivers.base import (
     PrinterDriver,
     PrinterFiles,
     TemperatureControl,
+    blocks,
+    call_driver,
 )
 from backend.app.services.printer_drivers.registry import (
     DEFAULT_VENDOR,
@@ -52,6 +54,8 @@ __all__ = [
     "PrinterFiles",
     "TemperatureControl",
     "available_vendors",
+    "blocks",
+    "call_driver",
     "camera_source_at",
     "driver_spec_at",
     "forget_printer_address",

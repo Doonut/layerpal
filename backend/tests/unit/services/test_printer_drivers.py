@@ -415,14 +415,32 @@ class TestDriverAtAnAddress:
     def _clean(self):
         with registered_standin():
             yield
-        for address in ("192.0.2.72", "192.0.2.73", "192.168.1.60"):
-            forget_printer_address(address)
+        for printer_id in (11, 12, 13):
+            forget_printer_address(printer_id)
 
     def test_a_connected_printer_decides(self):
-        note_printer_address("192.0.2.72", STANDIN)
+        note_printer_address(11, "192.0.2.72", STANDIN)
         assert driver_spec_at("192.0.2.72", "Another 2").vendor == STANDIN
-        forget_printer_address("192.0.2.72")
+        forget_printer_address(11)
         assert driver_spec_at("192.0.2.72", "Another 2").vendor == "bambu"
+
+    def test_a_changed_address_replaces_the_old_one(self):
+        note_printer_address(11, "192.0.2.72", STANDIN)
+        note_printer_address(11, "192.0.2.73", STANDIN)
+        assert driver_spec_at("192.0.2.73", "Another 2").vendor == STANDIN
+        assert driver_spec_at("192.0.2.72", "Another 2").vendor == "bambu"
+
+    def test_deleting_one_of_two_printers_at_an_address_keeps_the_other(self):
+        note_printer_address(11, "192.0.2.72", STANDIN)
+        note_printer_address(12, "192.0.2.72", STANDIN)
+        forget_printer_address(11)
+        assert driver_spec_at("192.0.2.72", "Another 2").vendor == STANDIN
+
+    def test_two_brands_at_one_address_go_by_the_model(self):
+        note_printer_address(11, "192.0.2.72", STANDIN)
+        note_printer_address(12, "192.0.2.72", "flashforge")
+        assert driver_spec_at("192.0.2.72", "FlashForge Creator 5 Pro").vendor == "flashforge"
+        assert driver_spec_at("192.0.2.72", STANDIN_MODEL).vendor == STANDIN
 
     def test_a_model_a_brand_claims(self):
         assert driver_spec_at("192.0.2.73", STANDIN_MODEL).vendor == STANDIN
@@ -430,11 +448,11 @@ class TestDriverAtAnAddress:
         assert driver_spec_at("192.0.2.73", "X1C").vendor == "bambu"
 
     def test_a_flashforge_row_stored_as_bambu(self):
-        note_printer_address("192.168.1.60", "bambu")
+        note_printer_address(13, "192.168.1.60", "bambu")
         assert driver_spec_at("192.168.1.60", "Creator5Pro").vendor == "flashforge"
 
     def test_files_and_camera_at_an_address(self):
-        note_printer_address("192.0.2.72", STANDIN)
+        note_printer_address(11, "192.0.2.72", STANDIN)
         assert isinstance(printer_files_at("192.0.2.72", ""), PrinterFiles)
         assert printer_files_at("192.0.2.73", "code", "X1C") is None
         assert camera_source_at("192.0.2.73", "code", "X1C") is None
@@ -455,7 +473,7 @@ class TestDriverAtAnAddress:
         from backend.app.services import printer_manager as pm_module
 
         rows = MagicMock()
-        rows.all.return_value = [("192.0.2.72", STANDIN), ("192.0.2.73", None)]
+        rows.all.return_value = [(11, "192.0.2.72", STANDIN), (12, "192.0.2.73", None)]
         active = MagicMock()
         active.scalars.return_value.all.return_value = []
         db = MagicMock()
@@ -502,3 +520,38 @@ class TestPrinterCreateDriverRequirements:
     def test_a_bambu_address_takes_no_port(self):
         with pytest.raises(ValidationError, match="port"):
             PrinterCreate(name="P", ip_address="192.168.1.2:8883", serial_number="01P00A000000000", access_code="x")
+
+
+class TestCallDriver:
+    """Async code calls a driver that waits on its printer in a worker thread."""
+
+    async def test_a_blocking_driver_runs_in_a_worker_thread(self):
+        import threading
+
+        from backend.app.services.printer_drivers import call_driver
+
+        class Slow:
+            blocking_io = True
+
+            def pause_print(self) -> threading.Thread:
+                return threading.current_thread()
+
+        driver = Slow()
+        assert await call_driver(driver, driver.pause_print) is not threading.current_thread()
+
+    async def test_any_other_driver_is_called_directly(self):
+        import threading
+
+        from backend.app.services.printer_drivers import call_driver
+
+        driver = MagicMock()
+        driver.pause_print.side_effect = lambda: threading.current_thread()
+        assert await call_driver(driver, driver.pause_print) is threading.current_thread()
+        assert await call_driver(None, lambda value: value, 5) == 5
+
+    def test_the_http_drivers_say_they_block(self):
+        from backend.app.services.flashforge_local import FlashForgeLocalClient
+        from backend.app.services.printer_drivers import blocks
+
+        assert FlashForgeLocalClient.blocking_io is True
+        assert blocks(MagicMock()) is False

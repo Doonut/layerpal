@@ -15,13 +15,14 @@ from backend.app.services.flashforge_local import FlashForgeFiles
 from backend.app.services.printer_drivers import forget_printer_address, note_printer_address
 
 ADDRESS = "192.0.2.72"
+PRINTER_ID = 72
 
 
 @pytest.fixture(autouse=True)
 def flashforge_at_the_address():
-    note_printer_address(ADDRESS, "flashforge")
+    note_printer_address(PRINTER_ID, ADDRESS, "flashforge")
     yield
-    forget_printer_address(ADDRESS)
+    forget_printer_address(PRINTER_ID)
 
 
 @pytest.fixture
@@ -91,5 +92,5 @@ def test_a_bambu_printer_has_no_driver_store():
 
 
 def test_a_flashforge_printer_is_found_by_model_before_it_connects():
-    forget_printer_address(ADDRESS)
+    forget_printer_address(PRINTER_ID)
     assert isinstance(bambu_ftp._driver_files(ADDRESS, "", "Creator 5 Pro"), FlashForgeFiles)

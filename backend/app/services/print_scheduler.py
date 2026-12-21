@@ -97,6 +97,7 @@ from backend.app.services.mqtt_relay import mqtt_relay
 from backend.app.services.notification_service import notification_service
 from backend.app.services.plate_changer import is_count_pending, is_count_unknown
 from backend.app.services.print_cost_estimate import estimate_queue_source_cost
+from backend.app.services.printer_drivers import call_driver
 from backend.app.services.printer_manager import (
     printer_manager,
     printer_tray_layout,
@@ -12841,7 +12842,9 @@ class PrintScheduler:
         # parses + injects it only for dual-nozzle models so a null on every
         # other model is a transparent pass-through. The rack fallback is
         # resolved down there too, where the live rack position is known.
-        started = printer_manager.start_print(
+        started = await call_driver(
+            printer_manager.get_driver(item.printer_id),
+            printer_manager.start_print,
             item.printer_id,
             remote_filename,
             plate_id=effective_plate_id,
