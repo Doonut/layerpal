@@ -19,7 +19,7 @@ from urllib.parse import parse_qs, urlsplit
 import httpx
 import pytest
 
-from backend.app.services import klipper_local
+from backend.app.services import klipper_local, print_scheduler
 from backend.app.services.klipper_local import (
     LAYER_HEIGHT_SAMPLES,
     KlipperFiles,
@@ -40,6 +40,7 @@ from backend.app.services.klipper_local import (
     subtask_name_for,
 )
 from backend.app.services.printer_drivers import CameraSource
+from backend.app.services.printer_manager import printer_manager
 
 FIXTURES = Path(__file__).resolve().parents[2] / "_fixtures" / "moonraker_giga"
 
@@ -851,6 +852,76 @@ class TestActions:
         call = moonraker.called("POST", "/printer/print/start")[0]
         assert call["query"]["filename"] == "Bracket.gcode"
         assert call["timeout"] == klipper_local.PRINT_START_TIMEOUT_SECONDS
+
+    def test_a_start_waits_behind_another_command_until_klipper_runs_it(self, monkeypatch):
+        """Over the socket the answer comes when it does; a proxy gives up on HTTP's."""
+        monkeypatch.setattr(klipper_local, "PRINT_START_TIMEOUT_SECONDS", 0.05)
+        client = make_client()
+        client._ws = socket = FakeSocket()
+        assert client.start_print("Bracket.gcode") is True
+        sent = socket.sent[-1]
+        assert (sent["method"], sent["params"]) == ("printer.print.start", {"filename": "Bracket.gcode"})
+        assert client.start_waiting is True
+
+        client._handle_message(socket, status_update({"toolhead": {"homed_axes": "xyz"}}))
+        client._handle_message(socket, json.dumps({"jsonrpc": "2.0", "id": sent["id"] + 1, "result": "ok"}))
+        assert client.start_waiting is True
+        client._handle_message(socket, json.dumps({"jsonrpc": "2.0", "id": sent["id"], "result": "ok"}))
+        assert client.start_waiting is False
+        assert client.last_start_refusal is None
+
+    def test_a_start_refused_after_its_wait(self, monkeypatch):
+        monkeypatch.setattr(klipper_local, "PRINT_START_TIMEOUT_SECONDS", 0.05)
+        client = make_client()
+        client._ws = socket = FakeSocket()
+        assert client.start_print("Bracket.gcode") is True
+        error = {"code": 400, "message": "Unable to open file"}
+        client._handle_message(socket, json.dumps({"jsonrpc": "2.0", "id": socket.sent[-1]["id"], "error": error}))
+        assert client.start_waiting is False
+        assert client.last_start_refusal == ("error", "Unable to open file")
+
+    @pytest.mark.parametrize(
+        ("answer", "started"), [({"result": "ok"}, True), ({"error": {"message": "SD busy"}}, False)]
+    )
+    def test_a_start_answered_at_once(self, answer, started):
+        client = make_client()
+
+        class Answering(FakeSocket):
+            def send(self, raw):
+                super().send(raw)
+                client._handle_message(self, json.dumps({"jsonrpc": "2.0", "id": self.sent[-1]["id"], **answer}))
+
+        client._ws = Answering()
+        assert client.start_print("Bracket.gcode") is started
+        assert client.start_waiting is False
+        client._ws = None
+
+    def test_the_queue_sees_the_start_waiting_and_the_refusal(self, monkeypatch):
+        """Through the printer manager, whose ``get_client`` has Bambu printers only."""
+        monkeypatch.setattr(klipper_local, "PRINT_START_TIMEOUT_SECONDS", 0.05)
+        client = make_client()
+        client._ws = socket = FakeSocket()
+        monkeypatch.setitem(printer_manager._clients, 7, client)
+        monkeypatch.setitem(printer_manager._vendors, 7, "klipper")
+        assert print_scheduler._start_waiting(7) is False
+        client.start_print("Bracket.gcode")
+        assert print_scheduler._start_waiting(7) is True
+        error = {"code": 400, "message": "SD busy"}
+        client._handle_message(socket, json.dumps({"jsonrpc": "2.0", "id": socket.sent[-1]["id"], "error": error}))
+        assert print_scheduler._start_waiting(7) is False
+        assert printer_manager.get_driver(7).last_start_refusal == ("error", "SD busy")
+
+    def test_a_socket_that_went_away_starts_over_http(self, moonraker):
+        class Closed(FakeSocket):
+            def send(self, raw):
+                raise ConnectionError("closed")
+
+        moonraker.routes[("POST", "/printer/print/start")] = ok()
+        client = make_client()
+        client._ws = Closed()
+        assert client.start_print("Bracket.gcode") is True
+        assert len(moonraker.called("POST", "/printer/print/start")) == 1
+        assert client.start_waiting is False
 
     @pytest.mark.parametrize("answer", ["refused", "unreachable"])
     def test_a_print_start_that_fails(self, moonraker, answer):

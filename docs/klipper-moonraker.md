@@ -54,7 +54,7 @@ In Add Printer, choose **Klipper (Moonraker)** as the brand and enter:
 | Moving the print head and bed, homing | `G91`/`G1`/`G90` and `G28`, refused while printing and before the axes are homed. Extruding needs the nozzle at 170 °C or more |
 | Maintenance | Homing, `Z_TILT_ADJUST`, `QUAD_GANTRY_LEVEL`, `BED_MESH_CALIBRATE`, `SAVE_CONFIG`, motors off, firmware restart and the printer's own macros, as far as the printer has them (see [Maintenance](#maintenance)) |
 | Clearing errors | `FIRMWARE_RESTART` when Klipper has shut down |
-| Upload and print from the queue | `/server/files/upload`, then `/printer/print/start` |
+| Upload and print from the queue | `/server/files/upload`, then `printer.print.start` on the WebSocket (`/printer/print/start` without one) |
 | File list, download, delete, storage | `/server/files/directory`, `/server/files/gcodes/...` |
 | Cameras | Every webcam in `/server/webcams/list`, else `/webcam/?action=stream` and `?action=snapshot` (the Giga's list is empty, but its camera is there). See [Cameras](#cameras) |
 | Klipper shutdown and print errors | Shown as printer errors with Klipper's message |
@@ -122,6 +122,9 @@ Each asks before it runs, and none runs while printing. Moonraker answers a
 G-code command only when it has finished, so a long one (a bed mesh takes
 minutes on the Giga) is sent and left running. Until Klipper has finished it,
 the list offers only the firmware restart, which stops it.
+
+Klipper runs one command at a time, so a print the queue starts meanwhile waits
+its turn. The job stays with the printer and isn't sent again.
 
 ## Files: 3MF in, G-code on the printer
 

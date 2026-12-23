@@ -17,6 +17,7 @@ takes the G-code out of it (``Metadata/plate_<n>.gcode``) and stores that.
 from __future__ import annotations
 
 import asyncio
+import itertools
 import json
 import logging
 import math
@@ -63,7 +64,8 @@ STATE_PUSH_INTERVAL_SECONDS = 1.0
 # long: a refusal ("Must home axis first") comes back well within it, and a
 # command still running after it carries on.
 GCODE_ACCEPT_SECONDS = 4.0
-# A print start is waited for longer, so that a refusal still fails it.
+# A print start is waited for longer, so that a refusal still fails it. One that
+# takes longer still waits behind another command (``start_waiting``).
 PRINT_START_TIMEOUT_SECONDS = 30.0
 # The layer read from the head's height is that of the lowest of this many
 # heights, so that a Z-hop isn't taken for a layer. Moonraker sends a height
@@ -721,6 +723,15 @@ def _absolute_url(base: str, url: Any) -> str | None:
 
 
 @dataclass
+class _PrintStart:
+    """A print start sent over the socket, which Moonraker answers once Klipper has run it."""
+
+    request_id: int
+    answered: threading.Event = field(default_factory=threading.Event)
+    error: str | None = None
+
+
+@dataclass
 class KlipperPrinterState(PrinterState):
     """``PrinterState`` with the field the skip-objects card reads that it doesn't declare.
 
@@ -788,6 +799,22 @@ class KlipperLocalClient:
         self._last_bed_temp: float | None = None
         self._camera_checked = False
         self._ws: Any = None
+        self._request_ids = itertools.count(100)  # 1 and 2 are the session's own
+        self._start: _PrintStart | None = None
+        # Moonraker's refusal of the last print start. The queue's start check
+        # reads it, as it does Bambu's.
+        self.last_start_refusal: tuple[str, str | None] | None = None
+
+    @property
+    def start_waiting(self) -> bool:
+        """A print start was sent and Klipper has yet to run it.
+
+        It runs one command at a time, so a start waits for a bed mesh or a heat
+        soak to finish, and then prints. The queue doesn't send the job again
+        meanwhile.
+        """
+        start = self._start
+        return start is not None and not start.answered.is_set()
 
     @property
     def capabilities(self) -> PrinterCapabilities | None:
@@ -850,7 +877,42 @@ class KlipperLocalClient:
         except UnsafePathError as exc:
             logger.warning("Klipper print start refused at %s: %s", self.ip_address, exc)
             return False
-        return self._post_action("/printer/print/start", params={"filename": name}, timeout=PRINT_START_TIMEOUT_SECONDS)
+        self.last_start_refusal = None
+        start = self._send_start(name)
+        if start is None:
+            return self._post_action(
+                "/printer/print/start", params={"filename": name}, timeout=PRINT_START_TIMEOUT_SECONDS
+            )
+        if not start.answered.wait(PRINT_START_TIMEOUT_SECONDS):
+            logger.info("Klipper start of %s at %s waits behind another command", name, self.ip_address)
+            return True
+        return start.error is None
+
+    def _send_start(self, name: str) -> _PrintStart | None:
+        """Send a start over the socket; None without one.
+
+        Over HTTP the answer is lost once a proxy gives up on it: the Giga's
+        nginx does after a minute, and a bed mesh takes longer.
+        """
+        ws = self._ws
+        if ws is None:
+            return None
+        start = _PrintStart(next(self._request_ids))
+        self._start = start
+        try:
+            self._send(ws, "printer.print.start", {"filename": name}, start.request_id)
+        except Exception as exc:  # noqa: BLE001 - the socket went away before it was sent
+            logger.debug("Klipper start at %s not sent over the socket: %s", self.ip_address, exc)
+            self._start = None
+            return None
+        return start
+
+    def _start_answered(self, start: _PrintStart, error: Any) -> None:
+        if error:
+            start.error = str(error.get("message") if isinstance(error, dict) else error)
+            self.last_start_refusal = ("error", start.error)
+            logger.warning("Klipper print start refused at %s: %s", self.ip_address, start.error)
+        start.answered.set()
 
     def stop_print(self) -> bool:
         return self._post_action("/printer/print/cancel")
@@ -1114,6 +1176,10 @@ class KlipperLocalClient:
                         return
             finally:
                 self._ws = None
+                if self._start is not None:
+                    # Its answer went with the socket. The queue is back to
+                    # watching for the print itself.
+                    self._start.answered.set()
 
     @staticmethod
     def _identity() -> dict[str, str]:
@@ -1136,7 +1202,10 @@ class KlipperLocalClient:
         if not isinstance(message, dict):
             return
         method = message.get("method")
-        if method == "notify_status_update":
+        start = self._start
+        if start is not None and message.get("id") == start.request_id:
+            self._start_answered(start, message.get("error"))
+        elif method == "notify_status_update":
             params = message.get("params") or []
             if params and isinstance(params[0], dict):
                 with self._update_lock:
