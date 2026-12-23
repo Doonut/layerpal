@@ -52,6 +52,7 @@ def _client_context(ca_path: Path) -> ssl.SSLContext:
     # LAN address, not 127.0.0.1, so the name itself is not checked.
     context = ssl.create_default_context(cafile=str(ca_path))
     context.check_hostname = False
+    context.minimum_version = ssl.TLSVersion.TLSv1_2
     return context
 
 

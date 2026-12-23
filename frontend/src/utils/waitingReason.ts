@@ -34,7 +34,7 @@ const NOT_LOADED_PREFIX = 'Waiting for filament to be loaded: ';
 // Its text runs to the next "; <label>: " or the end, because the filament list
 // itself is "; "-joined.
 const CLAUSE = new RegExp(
-  `(^|; )((?:[^;]*?: )?)(${FILAMENT_PREFIX}|${NOT_LOADED_PREFIX}|${NO_MATCH_PREFIX.replace(/[./]/g, '\\$&')})(.*?)(?=; [^;:|]+: |$)`,
+  `(^|; )((?:[^;]*?: )?)(${FILAMENT_PREFIX}|${NOT_LOADED_PREFIX}|${NO_MATCH_PREFIX.replace(/[\\./]/g, '\\$&')})(.*?)(?=; [^;:|]+: |$)`,
   'gs',
 );
 
