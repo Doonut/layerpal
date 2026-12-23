@@ -4427,6 +4427,12 @@ async def release_plate_gate(db: AsyncSession, printer_id: int) -> None:
         if resolved is not None:
             await db.commit()
 
+    # "Next print will start shortly": now, not after the scheduler's interval (#3968).
+    # In here rather than the route, so a plate tag wakes the queue too.
+    from backend.app.services.print_scheduler import scheduler as print_scheduler
+
+    print_scheduler.wake()
+
 
 @router.post("/{printer_id}/clear-plate")
 async def clear_plate(
@@ -4476,6 +4482,10 @@ async def refill_plates(
     except Exception as e:
         logger.warning("Failed to broadcast plate changer count for printer %s: %s", printer_id, e)
 
+    # The jobs held for an empty plate changer can go now (#3968).
+    from backend.app.services.print_scheduler import scheduler as print_scheduler
+
+    print_scheduler.wake()
     return printer
 
 
