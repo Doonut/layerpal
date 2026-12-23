@@ -25,6 +25,7 @@ import tempfile
 import threading
 import time
 import zipfile
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -62,6 +63,12 @@ STATE_PUSH_INTERVAL_SECONDS = 1.0
 # long: a refusal ("Must home axis first") comes back well within it, and a
 # command still running after it carries on.
 GCODE_ACCEPT_SECONDS = 4.0
+# A print start is waited for longer, so that a refusal still fails it.
+PRINT_START_TIMEOUT_SECONDS = 30.0
+# The layer read from the head's height is that of the lowest of this many
+# heights, so that a Z-hop isn't taken for a layer. Moonraker sends a height
+# four times a second while printing, so a new layer shows after about 3 s.
+LAYER_HEIGHT_SAMPLES = 12
 UPLOAD_BASE_TIMEOUT_SECONDS = 60.0
 UPLOAD_FLOOR_BYTES_PER_SECOND = 100_000
 
@@ -757,7 +764,12 @@ class KlipperLocalClient:
         self.moonraker = Moonraker(self.ip_address, self.access_code)
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
+        # ``_lock`` guards ``_status`` and is only held for a moment. ``_update_lock``
+        # is held for a whole update, from the answer or message to the events it
+        # raises, HTTP requests included: the socket thread and a status refresh
+        # would otherwise both see a print end. Never wait for it on the event loop.
         self._lock = threading.RLock()
+        self._update_lock = threading.RLock()
         self._status: dict[str, dict[str, Any]] = {}
         self._objects: dict[str, list[str] | None] = dict(BASE_OBJECTS)
         self._hardware = KlipperHardware()
@@ -770,6 +782,9 @@ class KlipperLocalClient:
         self._last_push = 0.0
         self._dirty = False
         self._last_progress_int = -1
+        self._last_layer = 0
+        self._layer_heights: deque[float] = deque(maxlen=LAYER_HEIGHT_SAMPLES)
+        self._layer_filament = 0.0
         self._last_bed_temp: float | None = None
         self._camera_checked = False
         self._ws: Any = None
@@ -835,12 +850,7 @@ class KlipperLocalClient:
         except UnsafePathError as exc:
             logger.warning("Klipper print start refused at %s: %s", self.ip_address, exc)
             return False
-        try:
-            self.moonraker.post("/printer/print/start", params={"filename": name}, timeout=30)
-        except MoonrakerError as exc:
-            logger.warning("Klipper print start of %s failed at %s: %s", name, self.ip_address, exc)
-            return False
-        return True
+        return self._post_action("/printer/print/start", params={"filename": name}, timeout=PRINT_START_TIMEOUT_SECONDS)
 
     def stop_print(self) -> bool:
         return self._post_action("/printer/print/cancel")
@@ -1041,11 +1051,14 @@ class KlipperLocalClient:
             pass
 
     def _poll_once(self) -> None:
-        status = self.moonraker.query_objects(self._objects)
-        with self._lock:
-            self._status = {name: dict(value) for name, value in status.items() if isinstance(value, dict)}
-        self._seen()
-        self._apply(force_push=True)
+        # Asked for under the lock too: a socket message handled while this waits
+        # for its answer would be newer than the answer, and be overwritten by it.
+        with self._update_lock:
+            status = self.moonraker.query_objects(self._objects)
+            with self._lock:
+                self._status = {name: dict(value) for name, value in status.items() if isinstance(value, dict)}
+            self._seen()
+            self._apply(force_push=True)
 
     def _check_camera(self) -> None:
         if self._camera_checked:
@@ -1126,25 +1139,28 @@ class KlipperLocalClient:
         if method == "notify_status_update":
             params = message.get("params") or []
             if params and isinstance(params[0], dict):
-                with self._lock:
-                    _deep_merge(self._status, params[0])
-                self._apply()
+                with self._update_lock:
+                    with self._lock:
+                        _deep_merge(self._status, params[0])
+                    self._apply()
         elif method == "notify_klippy_ready":
             # Klipper restarted: its subscriptions went with it.
             self._discover_objects()
             self._send(ws, "printer.objects.subscribe", {"objects": self._objects}, 2)
         elif method in ("notify_klippy_disconnected", "notify_klippy_shutdown"):
-            with self._lock:
-                self._status.setdefault("webhooks", {})["state"] = (
-                    "shutdown" if method == "notify_klippy_shutdown" else "disconnected"
-                )
-            self._apply(force_push=True)
+            with self._update_lock:
+                with self._lock:
+                    self._status.setdefault("webhooks", {})["state"] = (
+                        "shutdown" if method == "notify_klippy_shutdown" else "disconnected"
+                    )
+                self._apply(force_push=True)
         elif message.get("id") == 2 and isinstance(message.get("result"), dict):
             status = message["result"].get("status")
             if isinstance(status, dict):
-                with self._lock:
-                    self._status = {name: dict(value) for name, value in status.items() if isinstance(value, dict)}
-                self._apply(force_push=True)
+                with self._update_lock:
+                    with self._lock:
+                        self._status = {name: dict(value) for name, value in status.items() if isinstance(value, dict)}
+                    self._apply(force_push=True)
         elif message.get("id") == 2 and "error" in message:
             logger.info("Klipper subscription at %s refused: %s", self.ip_address, message["error"])
 
@@ -1154,7 +1170,10 @@ class KlipperLocalClient:
     # Status -----------------------------------------------------------------
 
     def _apply(self, force_push: bool = False) -> None:
-        """Turn the merged Moonraker status into ``PrinterState`` and raise events."""
+        """Turn the merged Moonraker status into ``PrinterState`` and raise events.
+
+        Called with ``_update_lock`` held.
+        """
         with self._lock:
             status = json.loads(json.dumps(self._status))
         webhooks = status.get("webhooks", {})
@@ -1205,6 +1224,9 @@ class KlipperLocalClient:
             filename = previous_file
         if filename and filename != self._metadata_file:
             self._load_metadata(filename)
+        if mapped not in {"RUNNING", "PAUSE"} or filename != previous_file:
+            self._layer_heights.clear()
+            self._layer_filament = 0.0
 
         progress = _number(display.get("progress"), 0.0) or _number(sdcard.get("progress"), 0.0)
         if mapped == "FINISH":
@@ -1220,7 +1242,7 @@ class KlipperLocalClient:
             layer = self._layer_from_height(status)
         elif not layer and mapped == "PAUSE":
             # Paused, the head is parked: the layer is the one it left.
-            layer = getattr(self, "_last_layer", 0)
+            layer = self._last_layer
         if not total_layers:
             total_layers = self._total_layers_from_metadata()
         if total_layers:
@@ -1283,7 +1305,7 @@ class KlipperLocalClient:
             if mapped in {"FINISH", "FAILED"} and previous_state in running and self.on_print_complete:
                 self.on_print_complete(self._event_payload(self._completion_status(print_stats)))
         if mapped in {"RUNNING", "PAUSE"}:
-            if layer != getattr(self, "_last_layer", 0) and layer > 0 and self.on_layer_change:
+            if layer != self._last_layer and layer > 0 and self.on_layer_change:
                 self.on_layer_change(layer)
             percent = int(self.state.progress)
             if percent > self._last_progress_int and self._has_seen_state and self.on_print_progress:
@@ -1381,18 +1403,29 @@ class KlipperLocalClient:
 
         0 until filament has gone through: heating, homing and probing move
         the head to any height (the Giga's sits over 200 mm up while it heats).
+
+        A Z-hop lifts the head too, often by a layer or more, and only ever
+        lifts it. So the layer is that of the lowest of the last heights, and a
+        height counts only once more filament has gone through: a long travel or
+        a stop, at whatever height, changes nothing.
         """
-        if _number(status.get("print_stats", {}).get("filament_used")) <= 0:
-            return 0
         layer_height = _number(self._metadata.get("layer_height"))
         first = _number(self._metadata.get("first_layer_height"), layer_height)
         position = status.get("gcode_move", {}).get("gcode_position")
         if not layer_height or not isinstance(position, list) or len(position) < 3:
             return 0
         z = _number(position[2])
-        if z <= 0:
+        filament = _number(status.get("print_stats", {}).get("filament_used"))
+        if z > 0 and filament > self._layer_filament:
+            self._layer_filament = filament
+            self._layer_heights.append(z)
+        if not self._layer_heights:
             return 0
-        return max(1, math.ceil((z - first) / layer_height + 1 - 1e-6))
+        layer = max(1, math.ceil((min(self._layer_heights) - first) / layer_height + 1 - 1e-6))
+        if layer > 1 and len(self._layer_heights) < LAYER_HEIGHT_SAMPLES:
+            # So few heights could all be hops. Only layer 1 is certain.
+            return self._last_layer
+        return layer
 
     def _total_layers_from_metadata(self) -> int:
         layer_height = _number(self._metadata.get("layer_height"))
@@ -1443,22 +1476,24 @@ class KlipperLocalClient:
 
     # Actions -----------------------------------------------------------------
 
-    def _post_action(self, path: str) -> bool:
-        """Pause, resume, cancel or restart: True once Klipper runs it.
+    def _post_action(
+        self, path: str, *, params: dict[str, Any] | None = None, timeout: float = GCODE_ACCEPT_SECONDS
+    ) -> bool:
+        """Start, pause, resume, cancel or restart: True once Klipper runs it.
 
         Moonraker answers when the printer's macro is done, which can take
         a while: the Giga's RESUME took over 30 s on a real print, reheating
         and moving back. As with G-code run by hand, one still running after
-        ``GCODE_ACCEPT_SECONDS`` was accepted; a refusal ("Print is not
-        paused") comes back sooner and counts as failed.
+        ``timeout`` was accepted; a refusal ("Print is not paused") comes back
+        sooner and counts as failed.
         """
         try:
-            self.moonraker.post(path, timeout=GCODE_ACCEPT_SECONDS)
+            self.moonraker.post(path, params=params, timeout=timeout)
         except MoonrakerStillRunning:
-            logger.info("Klipper %s at %s is still running; carrying on", path, self.ip_address)
+            logger.info("Klipper %s %s at %s is still running; carrying on", path, params or "", self.ip_address)
             return True
         except MoonrakerError as exc:
-            logger.warning("Klipper %s failed at %s: %s", path, self.ip_address, exc)
+            logger.warning("Klipper %s %s failed at %s: %s", path, params or "", self.ip_address, exc)
             return False
         return True
 

@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import io
 import json
+import threading
 import time
 import zipfile
 from pathlib import Path
@@ -20,6 +21,7 @@ import pytest
 
 from backend.app.services import klipper_local
 from backend.app.services.klipper_local import (
+    LAYER_HEIGHT_SAMPLES,
     KlipperFiles,
     KlipperLocalClient,
     Moonraker,
@@ -434,6 +436,32 @@ def printing(filename: str = "Bracket.gcode", progress: float = 0.25, layer: int
     }
 
 
+CUBE = "Giga_test_cube.gcode"
+
+
+def cube_client(recorder: Recorder | None = None) -> KlipperLocalClient:
+    """A client that knows the cube's layers: 67 of 0.3 mm, none reported by its G-code."""
+    client = make_client(recorder)
+    client._metadata_file = CUBE
+    client._metadata = {"layer_height": 0.3, "first_layer_height": 0.3, "object_height": 20.1}
+    return client
+
+
+def head_at(z: float, filament_used: float) -> dict:
+    status = printing(filename=CUBE, layer=None)
+    status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
+    status["print_stats"]["filament_used"] = filament_used
+    status["gcode_move"] = {"gcode_position": [607.5, 200.0, z, 0.0]}
+    return status
+
+
+def extrude_at(client: KlipperLocalClient, z: float, start: float, count: int = LAYER_HEIGHT_SAMPLES) -> float:
+    """``count`` updates from a head printing at ``z``; the filament used by the end."""
+    for i in range(count):
+        client._handle_message(FakeSocket(), status_update(head_at(z, start + i)))
+    return start + count - 1
+
+
 class TestLiveStatus:
     def test_an_idle_giga(self, moonraker):
         client = make_client()
@@ -595,17 +623,10 @@ class TestLiveStatus:
         assert client.state.state == "unknown"
 
     def test_layers_from_height_when_the_gcode_reports_none(self):
-        client = make_client()
-        client._metadata_file = "Bracket.gcode"
-        client._metadata = {"layer_height": 0.3, "first_layer_height": 0.3, "object_height": 30.0}
-        ws = FakeSocket()
-        status = printing(layer=None)
-        status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
-        status["print_stats"]["filament_used"] = 120.0
-        status["gcode_move"] = {"gcode_position": [10.0, 10.0, 3.0, 0.0]}
-        client._handle_message(ws, status_update(status))
+        client = cube_client()
+        extrude_at(client, 3.0, 120.0)
         assert client.state.layer_num == 10
-        assert client.state.total_layers == 100
+        assert client.state.total_layers == 67
 
     @pytest.mark.parametrize(
         ("z", "filament_used", "layer"),
@@ -617,34 +638,127 @@ class TestLiveStatus:
         ],
     )
     def test_layers_from_height_only_while_printing_the_part(self, z, filament_used, layer):
-        client = make_client()
-        client._metadata_file = "Giga_test_cube.gcode"
-        client._metadata = {"layer_height": 0.3, "first_layer_height": 0.3, "object_height": 20.1}
-        status = printing(filename="Giga_test_cube.gcode", layer=None)
-        status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
-        status["print_stats"]["filament_used"] = filament_used
-        status["gcode_move"] = {"gcode_position": [607.5, 200.0, z, 0.0]}
-        client._handle_message(FakeSocket(), status_update(status))
+        client = cube_client()
+        for i in range(LAYER_HEIGHT_SAMPLES):
+            client._handle_message(FakeSocket(), status_update(head_at(z, filament_used and filament_used + i)))
         assert (client.state.layer_num, client.state.total_layers) == (layer, 67)
 
-    def test_a_paused_print_keeps_its_layer_while_the_head_is_parked(self):
-        client = make_client()
-        client._metadata_file = "Giga_test_cube.gcode"
-        client._metadata = {"layer_height": 0.3, "first_layer_height": 0.3, "object_height": 20.1}
+    def test_a_z_hop_is_not_a_layer(self):
+        """The Giga's profile hops 0.4 mm on 0.3 mm layers: layer 1 at 0.3, its hops at 0.7."""
+        rec = Recorder()
+        client = cube_client(rec)
         ws = FakeSocket()
-        status = printing(filename="Giga_test_cube.gcode", layer=None)
-        status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
-        status["print_stats"]["filament_used"] = 300.0
-        status["gcode_move"] = {"gcode_position": [607.5, 200.0, 2.1, 0.0]}
-        client._handle_message(ws, status_update(status))
+        used = 10.0
+        # The first update of all may be in a hop, and most of them can be on a layer of small parts.
+        for z in [0.7, 0.7, 0.3, 0.7, 0.7, 0.7, 0.3, 0.7, 0.7] * 4:
+            used += 1
+            client._handle_message(ws, status_update(head_at(z, used)))
+        assert client.state.layer_num == 1
+        assert rec.layers == [1]
+
+        # Really the next layer: every height is higher now.
+        used = extrude_at(client, 0.6, used + 1)
+        assert client.state.layer_num == 2
+        extrude_at(client, 0.9, used + 1)
+        assert client.state.layer_num == 3
+        assert rec.layers == [1, 2, 3]
+
+    def test_a_long_travel_or_stop_above_the_part_is_not_a_layer(self):
+        """However long it lasts: a height counts only once more filament has gone through."""
+        rec = Recorder()
+        client = cube_client(rec)
+        used = extrude_at(client, 0.3, 10.0)
+        for _ in range(LAYER_HEIGHT_SAMPLES * 3):
+            client._handle_message(FakeSocket(), status_update(head_at(30.0, used - 0.8)))  # retracted
+        assert client.state.layer_num == 1
+        assert rec.layers == [1]
+
+    def test_the_next_print_starts_from_no_layer(self):
+        client = cube_client()
+        extrude_at(client, 3.3, 400.0)
+        assert client.state.layer_num == 11
+        client._handle_message(FakeSocket(), status_update({"print_stats": {"state": "complete"}}))
+        client._handle_message(FakeSocket(), status_update(head_at(220.2, 0.0)))
+        assert (client.state.state, client.state.layer_num) == ("RUNNING", 0)
+        client._handle_message(FakeSocket(), status_update(head_at(0.3, 5.0)))
+        assert client.state.layer_num == 1
+
+    def test_a_paused_print_keeps_its_layer_while_the_head_is_parked(self):
+        client = cube_client()
+        extrude_at(client, 2.1, 300.0)
         assert client.state.layer_num == 7
         client._handle_message(
-            ws,
+            FakeSocket(),
             status_update(
                 {"print_stats": {"state": "paused"}, "gcode_move": {"gcode_position": [10.0, 10.0, 210.0, 0.0]}}
             ),
         )
         assert (client.state.state, client.state.layer_num) == ("PAUSE", 7)
+
+    def test_a_print_end_seen_by_the_socket_and_a_refresh_is_one_end(self, moonraker):
+        """Both see RUNNING turn to standby while the first still waits for the job history."""
+        history_asked, history_may_answer = threading.Event(), threading.Event()
+
+        def history(call):
+            history_asked.set()
+            assert history_may_answer.wait(5)
+            return httpx.Response(
+                200, json={"result": {"jobs": [{"filename": "Bracket.gcode", "status": "completed"}]}}
+            )
+
+        ended = {"print_stats": {"state": "standby", "filename": ""}, "webhooks": {"state": "ready"}}
+        moonraker.routes[("GET", "/server/history/list")] = history
+        moonraker.routes[("GET", "/printer/objects/query")] = {"result": {"status": ended}}
+        rec = Recorder()
+        client = make_client(rec)
+        client._handle_message(FakeSocket(), status_update({"print_stats": {"state": "standby"}}))
+        client._handle_message(FakeSocket(), status_update(printing()))
+
+        socket = threading.Thread(target=client._handle_message, args=(FakeSocket(), status_update(ended)))
+        refresh = threading.Thread(target=client.request_status_update)
+        socket.start()
+        assert history_asked.wait(5)
+        refresh.start()
+        refresh.join(0.3)
+        assert refresh.is_alive()  # it waits for the socket's update to finish
+        # Nothing the event loop reads waits with it.
+        assert isinstance(client.machine_actions(), list)
+        history_may_answer.set()
+        socket.join(5)
+        refresh.join(5)
+        assert not socket.is_alive() and not refresh.is_alive()
+        assert [c["status"] for c in rec.completes] == ["completed"]
+        assert len(moonraker.called("GET", "/server/history/list")) == 1
+        assert client.state.state == "IDLE"
+
+    def test_a_refresh_does_not_undo_a_newer_socket_message(self, moonraker):
+        """A refresh answered just before the print ended must not put it back to printing."""
+        query_asked, query_may_answer = threading.Event(), threading.Event()
+
+        def still_printing(call):
+            query_asked.set()
+            assert query_may_answer.wait(5)
+            return httpx.Response(200, json={"result": {"status": {**printing(), "webhooks": {"state": "ready"}}}})
+
+        rec = Recorder()
+        client = make_client(rec)
+        client._handle_message(FakeSocket(), status_update({"print_stats": {"state": "standby"}}))
+        client._handle_message(FakeSocket(), status_update(printing()))
+        moonraker.routes[("GET", "/printer/objects/query")] = still_printing
+
+        refresh = threading.Thread(target=client.request_status_update)
+        refresh.start()
+        assert query_asked.wait(5)
+        complete = status_update({"print_stats": {"state": "complete"}})
+        socket = threading.Thread(target=client._handle_message, args=(FakeSocket(), complete))
+        socket.start()
+        socket.join(0.3)
+        query_may_answer.set()
+        refresh.join(5)
+        socket.join(5)
+        assert not socket.is_alive() and not refresh.is_alive()
+        assert client.state.state == "FINISH"
+        assert (len(rec.starts), len(rec.completes)) == (1, 1)
 
     def test_layers_and_time_from_the_gcode_when_moonraker_cant_read_it(self, moonraker):
         """The Giga's Moonraker v0.7.1 doesn't know OrcaSlicer: its metadata has no layers or time."""
@@ -661,12 +775,7 @@ class TestLiveStatus:
             206, content=head if call["headers"]["Range"].startswith("bytes=0-") else tail
         )
         client = make_client()
-        status = printing(layer=None)
-        status["print_stats"]["filename"] = "Giga_test_cube.gcode"
-        status["print_stats"]["info"] = {"current_layer": None, "total_layer": None}
-        status["print_stats"]["filament_used"] = 400.0
-        status["gcode_move"] = {"gcode_position": [607.5, 200.0, 3.3, 0.0]}
-        client._handle_message(FakeSocket(), status_update(status))
+        extrude_at(client, 3.3, 400.0)
         assert (client.state.layer_num, client.state.total_layers) == (11, 67)
         assert client.state.raw_data["estimated_time_seconds"] == 654
 
@@ -730,6 +839,28 @@ class TestActions:
         moonraker.routes[("POST", "/printer/print/resume")] = slow
         assert make_client().resume_print() is True
         assert moonraker.called("POST", "/printer/print/resume")[0]["timeout"] == klipper_local.GCODE_ACCEPT_SECONDS
+
+    def test_a_print_still_starting_was_accepted(self, moonraker):
+        """A start waits its turn behind G-code already running, a bed mesh say, and then prints."""
+
+        def slow(call):
+            raise httpx.ReadTimeout("still running")
+
+        moonraker.routes[("POST", "/printer/print/start")] = slow
+        assert make_client().start_print("Bracket.gcode") is True
+        call = moonraker.called("POST", "/printer/print/start")[0]
+        assert call["query"]["filename"] == "Bracket.gcode"
+        assert call["timeout"] == klipper_local.PRINT_START_TIMEOUT_SECONDS
+
+    @pytest.mark.parametrize("answer", ["refused", "unreachable"])
+    def test_a_print_start_that_fails(self, moonraker, answer):
+        def fail(call):
+            if answer == "unreachable":
+                raise httpx.ConnectError("connection refused")
+            return httpx.Response(400, json={"error": {"code": 400, "message": "SD busy"}})
+
+        moonraker.routes[("POST", "/printer/print/start")] = fail
+        assert make_client().start_print("Bracket.gcode") is False
 
     @pytest.mark.parametrize(("heater", "script"), [("nozzle", "M104 S215"), ("bed", "M140 S60")])
     def test_temperatures_use_the_printers_own_gcode(self, moonraker, heater, script):

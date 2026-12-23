@@ -62,7 +62,8 @@ In Add Printer, choose **Klipper (Moonraker)** as the brand and enter:
 Remaining time comes from the slicer's estimate in the file's metadata when
 there is one, else from the time printed and the progress, as Fluidd does.
 Layers come from the G-code's `SET_PRINT_STATS_INFO` when it has them, else
-from the nozzle height and the file's layer height.
+from the nozzle height and the file's layer height. Z-hops are ignored, so a
+new layer read from the height shows about 3 seconds after it starts.
 
 ## What doesn't
 
