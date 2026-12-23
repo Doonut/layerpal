@@ -3830,6 +3830,12 @@ class BambuMQTTClient:
             )
             self.on_ams_change(self.state.raw_data.get("ams") or [])
 
+    def _is_a2l(self) -> bool:
+        """Is this printer an A2L, by name or internal model code?"""
+        from backend.app.utils.printer_models import normalize_printer_model, normalize_printer_model_id
+
+        return "A2L" in (normalize_printer_model(self.model), normalize_printer_model_id(self.model))
+
     def _normalize_a2l_am_units(self, ams_list) -> None:
         """A2L AMS-Lite normalisation (#a2l-am-unit-16): rewrite the physical unit
         id 16 -> 6 in place, as early as possible, so every downstream reader —
@@ -4618,10 +4624,16 @@ class BambuMQTTClient:
                 )
             except (TypeError, ValueError):
                 parsed_tray_exist_bits = None
-            if parsed_tray_exist_bits == 0 and ams_payload_has_loaded_tray_content(ams_data):
+            # With power_on_flag false only an A2L gets this: an H2C, H3C and X1C
+            # keep listing the old spool after the last one is taken out, and
+            # the hold below (#4048) has to be able to empty that slot.
+            if (
+                parsed_tray_exist_bits == 0
+                and (ams_data.get("power_on_flag", True) or self._is_a2l())
+                and ams_payload_has_loaded_tray_content(ams_data)
+            ):
                 skip_zero_bit_clear = True
-                # Spools are still listed, so this is no "last spool out" either:
-                # don't let the hold (#4048) confirm it a few seconds later.
+                # Nor is it a "last spool out" for the hold to confirm later.
                 self.exist_bits_hold.reset()
                 logger.debug(
                     "[%s] Skipping all-zero tray_exist_bits clear because AMS payload contains loaded tray metadata",

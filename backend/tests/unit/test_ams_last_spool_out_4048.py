@@ -83,6 +83,27 @@ def test_the_printer_reporting_on_empties_the_slot(client, clock):
     assert _slot(client)["tray_type"] == ""
 
 
+@pytest.mark.parametrize("model", ["A2L", "N9"])
+def test_an_a2l_that_still_lists_its_spools_keeps_them(clock, model):
+    """LayerPal: an A2L can send all-zero bits while its slots are loaded."""
+    a2l = BambuMQTTClient(ip_address="192.168.1.100", serial_number="TESTA2L", access_code="12345678", model=model)
+    _report(a2l, LOADED)
+    _report(a2l, NONE_LEFT)
+    clock[0] += AllZeroExistBitsHold.CONFIRM_AFTER
+    _report(a2l)
+    assert _slot(a2l)["tray_type"] == "ABS"
+
+
+@pytest.mark.parametrize("model", ["H2C", "H3C", "X1C"])
+def test_other_models_empty_the_slot(clock, model):
+    printer = BambuMQTTClient(ip_address="192.168.1.100", serial_number="TEST4048", access_code="12345678", model=model)
+    _report(printer, LOADED)
+    _report(printer, NONE_LEFT)
+    clock[0] += AllZeroExistBitsHold.CONFIRM_AFTER
+    _report(printer)
+    assert _slot(printer)["tray_type"] == ""
+
+
 def test_a_spool_back_in_time_cancels_it(client, clock):
     _report(client, LOADED)
     _report(client, NONE_LEFT)
